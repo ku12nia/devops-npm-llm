@@ -1,0 +1,20 @@
+{{- if .Values.monitoring.enabled -}}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ .Values.deploymentName }}-monitor
+  labels:
+    app: {{ .Values.deploymentName }}
+    release: kube-prom
+spec:
+  selector:
+    matchLabels:
+      app: {{ .Values.deploymentName }}
+  namespaceSelector:
+    matchNames:
+      - {{ .Release.Namespace }}
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 15s
+{{- end }}
