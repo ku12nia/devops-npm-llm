@@ -122,11 +122,11 @@ app.post('/ask', async (req, res) => {
   try {
     const session = new LlamaChatSession({
       contextSequence: sequence,
-      systemPrompt: 'You are a concise DevOps assistant. Answer directly in 2-3 clear sentences without repeating points.',
+      systemPrompt: 'Jawab pertanyaan secara singkat, padat, dan tuntas dalam 1 paragraf (maksimal 3 kalimat). Jangan gunakan daftar bernomor.',
     });
 
     const answer = await session.prompt(prompt, {
-      maxTokens: 120,
+      maxTokens: 200,
       temperature: 0.4,
       repeatPenalty: {
         penalty: 1.2,
