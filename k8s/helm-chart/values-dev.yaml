@@ -12,7 +12,7 @@ deploymentName: node-app
 image:
   repository: ku12nia/nodejs
   pullPolicy: IfNotPresent
-  tag: "llm-chatv1"
+  tag: "llm-chat"
 
 # ==========================================
 # 3. Networking: Service (Internal Access)
@@ -61,3 +61,13 @@ resources:
   limits:
     memory: "1536Mi"
     cpu: "1000m"
+
+# ==========================================
+# 8. Autoscaling: Horizontal Pod Autoscaler (HPA)
+# ==========================================
+autoscaling:
+  enabled: true
+  minReplicas: 1
+  maxReplicas: 3
+  targetCPUUtilizationPercentage: 70
+  targetMemoryUtilizationPercentage: 80

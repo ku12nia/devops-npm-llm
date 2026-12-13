@@ -21,6 +21,11 @@ spec:
   destination:
     server: 'https://kubernetes.default.svc'
     namespace: dev-apps
+  ignoreDifferences:
+    - group: apps
+      kind: Deployment
+      jsonPointers:
+        - /spec/replicas
   syncPolicy:
     automated:
       prune: true
@@ -52,6 +57,11 @@ spec:
   destination:
     server: 'https://kubernetes.default.svc'
     namespace: staging-apps
+  ignoreDifferences:
+    - group: apps
+      kind: Deployment
+      jsonPointers:
+        - /spec/replicas
   syncPolicy:
     automated:
       prune: true
@@ -83,6 +93,11 @@ spec:
   destination:
     server: 'https://kubernetes.default.svc'
     namespace: prod-apps
+  ignoreDifferences:
+    - group: apps
+      kind: Deployment
+      jsonPointers:
+        - /spec/replicas
   syncPolicy:
     automated:
       prune: true

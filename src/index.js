@@ -115,7 +115,9 @@ app.get('/', (req, res) => {
 app.post('/ask', async (req, res) => {
   if (!context) return res.status(503).json({ error: 'Model AI masih loading, coba beberapa detik lagi.' });
 
-  const prompt = req.body.prompt || 'Jelaskan apa itu Kubernetes dalam 2 kalimat singkat.';
+  const prompt = typeof req.body?.prompt === 'string' && req.body.prompt.trim()
+  ? req.body.prompt.trim()
+  : 'Halo! Perkenalkan dirimu secara singkat dalam 1 kalimat.';
   const endTimer = aiInferenceDuration.startTimer();
   const sequence = context.getSequence();
 
