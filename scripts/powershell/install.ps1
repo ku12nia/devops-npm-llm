@@ -1,7 +1,7 @@
 ﻿# ==============================================================================
 # MASTER DEVOPS LAB AUTOMATION SCRIPT (ENV-DRIVEN & ANTI-STUCK)
 # Stack 1 (CI/CD & GitOps): Jenkins, PostgreSQL, Nexus 3, SonarQube,
-#                          Ingress-Nginx, ArgoCD, PGAdmin, HashiCorp Vault
+#                          Ingress-Nginx, Metrics-Server, ArgoCD, PGAdmin, Vault
 # Stack 2 (Observability) : MinIO (S3 Backend), Kube-Prometheus, Thanos,
 #                          Grafana, Monitoring Ingress & Windows Hosts
 #
@@ -100,12 +100,14 @@ if (Test-Path $envFilePath) {
     exit 1
 }
 
-
 $HostJenkins    = if ($env:HOST_JENKINS) { $env:HOST_JENKINS } else { "jenkins.local" }
 $HostNexus      = if ($env:HOST_NEXUS) { $env:HOST_NEXUS } else { "nexus.local" }
 $HostSonarQube  = if ($env:HOST_SONARQUBE) { $env:HOST_SONARQUBE } else { "sonarqube.local" }
 $HostPgAdmin    = if ($env:HOST_PGADMIN) { $env:HOST_PGADMIN } else { "pgadmin.local" }
 $HostVault      = if ($env:HOST_VAULT) { $env:HOST_VAULT } else { "vault.local" }
+$HostAppDev     = if ($env:HOST_APP_DEV) { $env:HOST_APP_DEV } else { "node-app-dev.local" }
+$HostAppStaging = if ($env:HOST_APP_STAGING) { $env:HOST_APP_STAGING } else { "node-app-staging.local" }
+$HostAppProd    = if ($env:HOST_APP_PROD) { $env:HOST_APP_PROD } else { "node-app-prod.local" }
 
 $KubeContext    = Get-RequiredEnv "KUBE_CONTEXT"
 $MonNs          = Get-RequiredEnv "NAMESPACE"
@@ -459,10 +461,11 @@ Set-Content -Path $ComposeBridgePath -Value $ComposeBridgeContent -Encoding UTF8
 kubectl apply -f $ComposeBridgePath | Out-Null
 Write-Log "[OK] Docker Compose Ingress applied ($HostJenkins, $HostNexus, $HostSonarQube -> $DockerHostIp)." -ForegroundColor Green
 
+
 # ==============================================================================
-# PHASE 3: KUBERNETES CLUSTER VALIDATION & INGRESS-NGINX
+# PHASE 3: KUBERNETES CLUSTER VALIDATION, INGRESS-NGINX & METRICS-SERVER
 # ==============================================================================
-Write-Phase "PHASE 3: KUBERNETES CLUSTER VALIDATION & INGRESS-NGINX"
+Write-Phase "PHASE 3: KUBERNETES VALIDATION, INGRESS-NGINX & METRICS-SERVER"
 
 kubectl config use-context $KubeContext | Out-Null
 if (-not (Assert-KubeApiHealthy)) {
@@ -471,7 +474,6 @@ if (-not (Assert-KubeApiHealthy)) {
 }
 Write-Log "[OK] Connected to Kubernetes context: $KubeContext" -ForegroundColor Green
 
-# Pastikan namespace ingress-nginx & argocd siap sejajar seperti skrip monitoring
 foreach ($coreNs in @("ingress-nginx", "argocd", $MonNs)) {
     kubectl create namespace $coreNs --dry-run=client -o yaml | kubectl apply -f - | Out-Null
 }
@@ -490,6 +492,24 @@ helm upgrade --install ingress-nginx ingress-nginx/ingress-nginx `
     --wait --timeout 5m
 Write-Log "[OK] Ingress-Nginx Controller ready in namespace 'ingress-nginx'." -ForegroundColor Green
 
+# Install & Patch Metrics-Server (Wajib untuk HPA & kubectl top di Docker Desktop)
+Write-Log "Deploying & patching Metrics-Server for HPA and resource metrics..." -ForegroundColor Cyan
+kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml | Out-Null
+
+$msArgs = cmd /c "kubectl get deployment metrics-server -n kube-system -o jsonpath={.spec.template.spec.containers[0].args} 2>nul"
+if ($msArgs -notmatch "--kubelet-insecure-tls") {
+    $msPatchFile = Join-Path $ProjectRoot "metrics-server-patch.json"
+    '[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]' | Out-File -FilePath $msPatchFile -Encoding ascii
+    kubectl patch deployment metrics-server -n kube-system --type=json --patch-file $msPatchFile | Out-Null
+    Remove-Item $msPatchFile -ErrorAction SilentlyContinue
+    Write-Log "[OK] Patched metrics-server with --kubelet-insecure-tls." -ForegroundColor Green
+} else {
+    Write-Log "[OK] metrics-server already configured with --kubelet-insecure-tls." -ForegroundColor Green
+}
+
+kubectl rollout status deployment/metrics-server -n kube-system --timeout=120s | Out-Null
+Write-Log "[OK] Metrics-Server ready in namespace 'kube-system'." -ForegroundColor Green
+
 
 # ==============================================================================
 # PHASE 4: ARGO CD SETUP (HELM RINGAN, PASSWORD .ENV & INGRESS)
@@ -506,7 +526,6 @@ if (-not (Test-Path $ArgoManifestsDir)) {
     New-Item -ItemType Directory -Path $ArgoManifestsDir -Force | Out-Null
 }
 
-# Selaras dengan skrip monitoring: ringan tanpa dex, notifications, dan applicationSet
 $ArgoValuesPath = Join-Path $ArgoManifestsDir "argocd-values.yaml"
 $ArgoValuesContent = @"
 configs:
@@ -565,7 +584,7 @@ $encodedHash  = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes(
 $encodedMtime = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes((Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")))
 $patchContent = "{ `"data`": { `"admin.password`": `"$encodedHash`", `"admin.passwordMtime`": `"$encodedMtime`" } }"
 $patchFile    = Join-Path $ProjectRoot "argo-patch.json"
-$patchContent | Out-File -FilePath $patchFile -Encoding utf8
+$patchContent | Out-File -FilePath $patchFile -Encoding ascii
 kubectl patch secret argocd-secret -n argocd --type='merge' --patch-file $patchFile | Out-Null
 Remove-Item $patchFile -ErrorAction SilentlyContinue
 $null = cmd /c "kubectl delete secret argocd-initial-admin-secret -n argocd --ignore-not-found=true 2>nul"
@@ -755,6 +774,7 @@ foreach ($path in $secretsMap.Keys) {
     }
 }
 Write-Log "[OK] Vault ready and credentials synced from .env." -ForegroundColor Green
+
 $VaultIngressPath = Join-Path $ProjectRoot "k8s\vault-ingress.yaml"
 $VaultIngressContent = @"
 apiVersion: networking.k8s.io/v1
@@ -1017,6 +1037,7 @@ prometheus:
     prometheusExternalLabelName: "cluster"
     externalLabels:
       cluster: "$KubeContext"
+    serviceMonitorNamespaceSelector: {}
     resources:
       requests:
         cpu: "$PromCpuReq"
@@ -1191,7 +1212,7 @@ spec:
 Write-Phase "PHASE 9: WINDOWS HOSTS CONFIGURATION & ACCESS SUMMARY"
 
 $HostsFile    = "C:\Windows\System32\drivers\etc\hosts"
-$LocalDomains = @(HostArgoCD, $HostJenkins, $HostNexus, $HostSonarQube, $HostPgAdmin, $HostVault)
+$LocalDomains = @($HostArgoCD, $HostJenkins, $HostNexus, $HostSonarQube, $HostPgAdmin, $HostVault, $HostAppDev, $HostAppStaging, $HostAppProd)
 if (-not $SkipMonitoring) {
     $LocalDomains += @($HostThanos, $HostGrafana, $HostMinio)
 }
@@ -1215,13 +1236,6 @@ if ($MissingDomains.Count -gt 0) {
 Write-Host "`n==================================================================" -ForegroundColor Green
 Write-Host " [OK] DONE! ALL DEVOPS & MONITORING COMPONENTS INSTALLED!" -ForegroundColor Green
 Write-Host "==================================================================" -ForegroundColor Green
-Write-Log " - Argo CD         : http://$HostArgoCD (User: admin, Pass: $ArgoPass | NS: argocd)" -ForegroundColor Green
-# Write-Log " - Jenkins         : http://localhost:8080"
-# Write-Log "   Credentials     : $jenkinsInitPass" -ForegroundColor Green
-# Write-Log " - Nexus 3         : http://localhost:8082 (User: admin, Pass: $NexusPass)" -ForegroundColor Green
-# Write-Log " - SonarQube       : http://localhost:9002 (User: admin, Pass: $SonarPass)" -ForegroundColor Green
-# Write-Log " - PGAdmin         : http://localhost:8081 (User: $PgAdminEmail, Pass: $PgAdminPass | NS: $MonNs)"
-# Write-Log " - HashiCorp Vault : http://localhost:8200 (Token: $vaultRootToken | NS: vault)" -ForegroundColor Green
 Write-Log " - Jenkins         : http://$HostJenkins (atau http://localhost:8080)"
 Write-Log "   Credentials     : $jenkinsInitPass" -ForegroundColor Green
 Write-Log " - Argo CD         : http://$HostArgoCD (User: admin, Pass: $ArgoPass | NS: argocd)" -ForegroundColor Green
@@ -1230,6 +1244,7 @@ Write-Log " - SonarQube       : http://$HostSonarQube (User: admin, Pass: $Sonar
 Write-Log " - PGAdmin         : http://$HostPgAdmin (User: $PgAdminEmail, Pass: $PgAdminPass | NS: $MonNs)"
 Write-Log " - HashiCorp Vault : http://$HostVault (Token: $vaultRootToken | NS: vault)" -ForegroundColor Green
 Write-Log " - PostgreSQL      : localhost:5432 (User: postgres, Pass: $PgPass)"
+Write-Log " - App (Dev/Stg/Pr): http://$HostAppDev | http://$HostAppStaging | http://$HostAppProd"
 if (-not $SkipMonitoring) {
     Write-Log " - Thanos Query UI : http://$HostThanos" -ForegroundColor Cyan
     Write-Log " - Grafana UI      : http://$HostGrafana (User: admin | Pass: $GrafanaPass)" -ForegroundColor Cyan
