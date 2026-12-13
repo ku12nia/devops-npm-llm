@@ -44,3 +44,9 @@ vault:
   enabled: false  # Set to true to enable Vault Agent integration.
   role: "node-app-role"
   secretPath: "secret/data/apps/node-app/config"
+
+# ==========================================
+# 6. Observability: Prometheus & Thanos
+# ==========================================
+monitoring:
+  enabled: true
