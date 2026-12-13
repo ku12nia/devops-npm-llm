@@ -12,7 +12,7 @@ deploymentName: node-app
 image:
   repository: ku12nia/nodejs
   pullPolicy: IfNotPresent
-  tag: "manual-test"
+  tag: "llm-test"
 
 # ==========================================
 # 3. Networking: Service (Internal Access)
@@ -50,3 +50,14 @@ vault:
 # ==========================================
 monitoring:
   enabled: true
+
+# ==========================================
+# 7. Compute Resources (RAM & CPU untuk LLM)
+# ==========================================
+resources:
+  requests:
+    memory: "768Mi"
+    cpu: "250m"
+  limits:
+    memory: "1536Mi"
+    cpu: "1000m"
