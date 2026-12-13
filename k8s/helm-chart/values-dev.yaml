@@ -12,7 +12,7 @@ deploymentName: node-app
 image:
   repository: ku12nia/nodejs
   pullPolicy: IfNotPresent
-  tag: "64-dev"
+  tag: "manual-test"
 
 # ==========================================
 # 3. Networking: Service (Internal Access)
