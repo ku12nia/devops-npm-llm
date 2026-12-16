@@ -315,11 +315,14 @@ Running JVM workloads (Jenkins, SonarQube, Nexus) alongside Kubernetes, Promethe
 
 ```toml
 [wsl2]
-memory=6GB
-processors=4
-swap=1GB
+# The sweet spot for a total of 16GB of RAM (50% for WSL2, and the remaining 50% for Windows 11 + browser + Docker Desktop)
+memory=8GB
+processors=6
+# Safe buffer when loading GGUF models into 6GB VRAM, or for Jenkins/SonarQube burst builds
+swap=4GB
 pageReporting=true
-autoMemoryReclaim=gradual
+# More stable for CUDA/GPU memory allocation compared to 'gradual'
+autoMemoryReclaim=disabled
 ```
 
 *(Apply changes by running `wsl --shutdown` in PowerShell and restarting Docker Desktop.)*
