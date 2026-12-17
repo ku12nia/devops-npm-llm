@@ -23,7 +23,8 @@
       const promptInput = document.getElementById('prompt');
       const prompt = promptInput.value.trim();
       if (!prompt) return;
-
+      
+      promptInput.value = '';
       const btn = document.getElementById('btn');
       const box = document.getElementById('box');
 
