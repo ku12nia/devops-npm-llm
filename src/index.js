@@ -8,6 +8,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
 app.use(express.json());
 
+// Serve file statis (index.html, css, js) dari folder public/
+app.use(express.static(path.join(__dirname, 'public')));
+
 // --- 1. Setup Prometheus Metrics ---
 const register = new client.Registry();
 client.collectDefaultMetrics({ register });
@@ -54,70 +57,12 @@ async function initAI() {
 }
 
 // --- 3. Routes ---
-app.get('/', (req, res) => {
-  res.send(`
-    <!DOCTYPE html>
-    <html lang="id">
-    <head>
-      <meta charset="UTF-8">
-      <title>Node.js + Qwen2.5 Local LLM</title>
-      <style>
-        body { font-family: system-ui, sans-serif; max-width: 650px; margin: 40px auto; padding: 0 20px; background: #0f172a; color: #f8fafc; }
-        textarea { width: 100%; height: 90px; padding: 10px; border-radius: 8px; border: 1px solid #334155; background: #1e293b; color: #fff; font-size: 14px; box-sizing: border-box; }
-        button { margin-top: 10px; padding: 10px 20px; background: #3b82f6; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold; }
-        button:disabled { background: #475569; }
-        #box { margin-top: 20px; padding: 15px; border-radius: 8px; background: #1e293b; border: 1px solid #334155; white-space: pre-wrap; line-height: 1.5; }
-        .meta { font-size: 12px; color: #94a3b8; margin-top: 8px; }
-      </style>
-    </head>
-    <body>
-      <h2>Local LLM on Kubernetes (Qwen2.5-0.5B)</h2>
-      <textarea id="prompt" placeholder="Tanya apa saja ke Qwen2.5 lokal..."></textarea>
-      <button id="btn" onclick="askAI()">Kirim Pertanyaan</button>
-      <div id="box" style="display:none;"></div>
-
-      <script>
-        async function askAI() {
-          const prompt = document.getElementById('prompt').value.trim();
-          if (!prompt) return;
-          const btn = document.getElementById('btn');
-          const box = document.getElementById('box');
-          btn.disabled = true;
-          btn.innerText = 'Sedang mikir...';
-          box.style.display = 'block';
-          box.innerText = 'Menunggu jawaban Qwen2.5...';
-
-          try {
-            const res = await fetch('/ask', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ prompt })
-            });
-            const data = await res.json();
-            if (data.error) {
-              box.innerText = 'Error: ' + data.error;
-            } else {
-              box.innerHTML = data.answer + '<div class="meta">Waktu inference: ' + data.duration_seconds + ' detik</div>';
-            }
-          } catch (e) {
-            box.innerText = 'Gagal menghubungi server: ' + e.message;
-          } finally {
-            btn.disabled = false;
-            btn.innerText = 'Kirim Pertanyaan';
-          }
-        }
-      </script>
-    </body>
-    </html>
-  `);
-});
-
 app.post('/ask', async (req, res) => {
   if (!context) return res.status(503).json({ error: 'Model AI masih loading, coba beberapa detik lagi.' });
 
   const prompt = typeof req.body?.prompt === 'string' && req.body.prompt.trim()
-  ? req.body.prompt.trim()
-  : 'Halo! Perkenalkan dirimu secara singkat dalam 1 kalimat.';
+    ? req.body.prompt.trim()
+    : 'Halo! Perkenalkan dirimu secara singkat dalam 1 kalimat.';
   const endTimer = aiInferenceDuration.startTimer();
   const sequence = context.getSequence();
 

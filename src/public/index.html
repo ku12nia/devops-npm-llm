@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8">
+  <title>Node.js + Qwen2.5 Local LLM</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 650px; margin: 40px auto; padding: 0 20px; background: #0f172a; color: #f8fafc; }
+    textarea { width: 100%; height: 90px; padding: 10px; border-radius: 8px; border: 1px solid #334155; background: #1e293b; color: #fff; font-size: 14px; box-sizing: border-box; }
+    button { margin-top: 10px; padding: 10px 20px; background: #3b82f6; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold; }
+    button:disabled { background: #475569; }
+    #box { margin-top: 20px; padding: 15px; border-radius: 8px; background: #1e293b; border: 1px solid #334155; white-space: pre-wrap; line-height: 1.5; }
+    .meta { font-size: 12px; color: #94a3b8; margin-top: 8px; }
+  </style>
+</head>
+<body>
+  <h2>Local LLM on Kubernetes (Qwen2.5-0.5B)</h2>
+  <textarea id="prompt" placeholder="Tanya apa saja ke Qwen2.5 lokal..."></textarea>
+  <button id="btn" onclick="askAI()">Kirim Pertanyaan</button>
+  <div id="box" style="display:none;"></div>
+
+  <script>
+    async function askAI() {
+      const promptInput = document.getElementById('prompt');
+      const prompt = promptInput.value.trim();
+      if (!prompt) return;
+
+      const btn = document.getElementById('btn');
+      const box = document.getElementById('box');
+
+      btn.disabled = true;
+      btn.innerText = 'Sedang mikir...';
+      box.style.display = 'block';
+      box.innerText = 'Menunggu jawaban Qwen2.5...';
+
+      // Clear textarea langsung setelah pertanyaan dikirim
+      promptInput.value = '';
+
+      try {
+        const res = await fetch('/ask', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ prompt })
+        });
+        const data = await res.json();
+        if (data.error) {
+          box.innerText = 'Error: ' + data.error;
+        } else {
+          box.innerText = data.answer;
+          const meta = document.createElement('div');
+          meta.className = 'meta';
+          meta.innerText = 'Waktu inference: ' + data.duration_seconds + ' detik';
+          box.appendChild(meta);
+        }
+      } catch (e) {
+        box.innerText = 'Gagal menghubungi server: ' + e.message;
+      } finally {
+        btn.disabled = false;
+        btn.innerText = 'Kirim Pertanyaan';
+        promptInput.focus();
+      }
+    }
+
+    // Opsional: bisa tekan Enter untuk langsung kirim (Shift+Enter untuk baris baru)
+    document.getElementById('prompt').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        askAI();
+      }
+    });
+  </script>
+</body>
+</html>

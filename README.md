@@ -458,6 +458,44 @@ docker system prune -a
 
 ---
 
+### 10. Manual Build, Deploy & Verification (dev Environment)
+When testing code changes (such as src/index.js or src/public/) locally without triggering the Jenkins CI/CD pipeline:
+
+1. **Build & Push Docker Image:**
+
+```powershell
+   docker build -t ku12nia/nodejs:manual-test ./src
+   docker push ku12nia/nodejs:manual-test
+```
+2. **Update Image Tag in Helm Values:**
+Open k8s/helm-chart/values-dev.yaml and update the image tag to match manual-test (commit and push if Argo CD auto-sync is enabled):
+
+```powershell
+image:
+  tag: "manual-test"
+```
+
+3. **Apply Argo CD Application & Restart Deployment:**
+
+```powershell
+# Ensure the Argo CD Application manifest is registered/updated
+kubectl apply -f k8s/argocd/application.yaml
+
+# Restart the deployment so Kubernetes pulls and runs the updated image
+kubectl rollout restart deployment/node-app -n dev-apps
+```
+4. **Verify Argo CD Sync Status, HPA & Pod Health:**
+
+```powershell
+# 1. Inspect which specific resource is still Progressing in Argo CD
+kubectl get application node-app-dev -n argocd -o jsonpath="{range .status.resources[*]}{.kind}{'\t'}{.name}{'\t'}{.health.status}{'\t'}{.health.message}{'\n'}{end}"
+
+# 2. Check HPA metrics (TARGETS column) and running Pods in dev-apps
+kubectl get hpa,pods -n dev-apps
+```
+
+---
+
 ## 🛠️ Git Version Control Guide
 
 ```bash
