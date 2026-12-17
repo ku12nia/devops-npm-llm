@@ -12,7 +12,7 @@ deploymentName: node-app
 image:
   repository: ku12nia/nodejs
   pullPolicy: IfNotPresent
-  tag: "llama-qwen2.5"
+  tag: "llama-qwen2.5-fix"
 
 # ==========================================
 # 3. Networking: Service (Internal Access)
