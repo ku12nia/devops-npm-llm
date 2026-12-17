@@ -73,7 +73,7 @@ app.post('/ask', async (req, res) => {
     });
 
     const answer = await session.prompt(prompt, {
-      maxTokens: 200,
+      maxTokens: 512,
       temperature: 0.4,
       repeatPenalty: {
         penalty: 1.2,
