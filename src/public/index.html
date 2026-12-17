@@ -2,7 +2,7 @@
 <html lang="id">
 <head>
   <meta charset="UTF-8">
-  <title>Node.js + Qwen2.5 Local LLM</title>
+  <title>Node.js + Qwen3.5 Local LLM</title>
   <style>
     body { font-family: system-ui, sans-serif; max-width: 650px; margin: 40px auto; padding: 0 20px; background: #0f172a; color: #f8fafc; }
     textarea { width: 100%; height: 90px; padding: 10px; border-radius: 8px; border: 1px solid #334155; background: #1e293b; color: #fff; font-size: 14px; box-sizing: border-box; }
@@ -13,8 +13,8 @@
   </style>
 </head>
 <body>
-  <h2>Local LLM on Kubernetes (Qwen2.5-0.5B)</h2>
-  <textarea id="prompt" placeholder="Tanya apa saja ke Qwen2.5 lokal..."></textarea>
+  <h2>Local LLM on Kubernetes (Qwen3.5-8B)</h2>
+  <textarea id="prompt" placeholder="Tanya apa saja ke Qwen3.5 lokal..."></textarea>
   <button id="btn" onclick="askAI()">Kirim Pertanyaan</button>
   <div id="box" style="display:none;"></div>
 
@@ -23,7 +23,7 @@
       const promptInput = document.getElementById('prompt');
       const prompt = promptInput.value.trim();
       if (!prompt) return;
-      
+
       promptInput.value = '';
       const btn = document.getElementById('btn');
       const box = document.getElementById('box');
@@ -31,7 +31,7 @@
       btn.disabled = true;
       btn.innerText = 'Sedang mikir...';
       box.style.display = 'block';
-      box.innerText = 'Menunggu jawaban Qwen2.5...';
+      box.innerText = 'Menunggu jawaban Qwen3.5...';
 
       // Clear textarea langsung setelah pertanyaan dikirim
       promptInput.value = '';
