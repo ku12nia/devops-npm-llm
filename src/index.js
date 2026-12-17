@@ -42,7 +42,7 @@ app.use((req, res, next) => {
 
 // --- 2. Konfigurasi Ollama (GPU) ---
 const OLLAMA_URL = process.env.OLLAMA_URL || 'http://host.docker.internal:11434/api/chat';
-const LLM_MODEL = process.env.LLM_MODEL || 'qwen2.5:3b';
+const LLM_MODEL = process.env.LLM_MODEL || 'qwen3:8b';
 
 // --- 3. Routes ---
 app.post('/ask', async (req, res) => {
