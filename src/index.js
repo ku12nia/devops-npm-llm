@@ -58,10 +58,6 @@ app.post('/ask', async (req, res) => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         model: LLM_MODEL,
-        messages: [{ role: 'user', content: prompt }],
-        stream: false,
-        think: false,      // langsung jawab tanpa mikir panjang
-        keep_alive: -1
         messages: [
           {
             role: 'system',
@@ -75,6 +71,8 @@ app.post('/ask', async (req, res) => {
           repeat_penalty: 1.2,
         },
         stream: false,
+        think: false,
+        keep_alive: -1
       }),
     });
 
