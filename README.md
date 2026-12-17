@@ -485,7 +485,7 @@ kubectl apply -f k8s/argocd/application.yaml
 kubectl rollout restart deployment/node-app -n dev-apps
 
 # Force a hard refresh in Argo CD (so there’s no need to wait for polling)
-kubectl --% patch application node-app-dev -n argocd --type merge -p "{\"metadata\":{\"annotations\":{\"argocd.argoproj.io/refresh\":\"hard\"}}}"
+kubectl patch application node-app-dev -n argocd --type merge -p "{\"metadata\":{\"annotations\":{\"argocd.argoproj.io/refresh\":\"hard\"}}}"
 ```
 4. **Verify Argo CD Sync Status, HPA & Pod Health:**
 

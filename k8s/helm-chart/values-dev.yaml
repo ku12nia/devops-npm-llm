@@ -58,11 +58,11 @@ monitoring:
 # ==========================================
 resources:
   requests:
-    memory: "768Mi"
-    cpu: "250m"
+    memory: "128Mi"
+    cpu: "100m"
   limits:
-    memory: "1536Mi"
-    cpu: "1000m"
+    memory: "256Mi"
+    cpu: "500m"
 
 # ==========================================
 # 8. Autoscaling: Horizontal Pod Autoscaler (HPA)

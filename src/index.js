@@ -2,7 +2,6 @@ import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import client from 'prom-client';
-import { getLlama, LlamaChatSession } from 'node-llama-cpp';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -41,58 +40,57 @@ app.use((req, res, next) => {
   next();
 });
 
-// --- 2. Load Model LLM Lokal Sekali saat Startup ---
-const MODEL_PATH = path.join(__dirname, 'models', 'qwen2.5-0.5b-instruct-q4_k_m.gguf');
-let context = null;
-
-async function initAI() {
-  console.log('Memuat model LLM lokal...');
-  const llama = await getLlama();
-  const model = await llama.loadModel({ modelPath: MODEL_PATH });
-  context = await model.createContext({
-    contextSize: 1024,
-    threads: 4,
-  });
-  console.log('Model LLM siap melayani request!');
-}
+// --- 2. Konfigurasi Ollama (GPU) ---
+const OLLAMA_URL = process.env.OLLAMA_URL || 'http://host.docker.internal:11434/api/chat';
+const LLM_MODEL = process.env.LLM_MODEL || 'qwen2.5:3b';
 
 // --- 3. Routes ---
 app.post('/ask', async (req, res) => {
-  if (!context) return res.status(503).json({ error: 'Model AI masih loading, coba beberapa detik lagi.' });
-
   const prompt = typeof req.body?.prompt === 'string' && req.body.prompt.trim()
     ? req.body.prompt.trim()
     : 'Halo! Perkenalkan dirimu secara singkat dalam 1 kalimat.';
+
   const endTimer = aiInferenceDuration.startTimer();
-  const sequence = context.getSequence();
 
   try {
-    const session = new LlamaChatSession({
-      contextSequence: sequence,
-      systemPrompt: 'Jawab pertanyaan secara singkat, padat, dan tuntas dalam 1 paragraf (maksimal 3 kalimat). Jangan gunakan daftar bernomor.',
+    const response = await fetch(OLLAMA_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: LLM_MODEL,
+        messages: [
+          {
+            role: 'system',
+            content: 'Jawab pertanyaan secara singkat, padat, dan tuntas dalam 1 paragraf (maksimal 3 kalimat). Jangan gunakan daftar bernomor.',
+          },
+          { role: 'user', content: prompt },
+        ],
+        options: {
+          num_predict: 512,
+          temperature: 0.4,
+          repeat_penalty: 1.2,
+        },
+        stream: false,
+      }),
     });
 
-    const answer = await session.prompt(prompt, {
-      maxTokens: 512,
-      temperature: 0.4,
-      repeatPenalty: {
-        penalty: 1.2,
-        lastTokens: 64,
-      },
-    });
+    if (!response.ok) {
+      const errText = await response.text();
+      throw new Error(`Ollama HTTP ${response.status}: ${errText}`);
+    }
 
+    const data = await response.json();
     const durationSec = endTimer();
+
     res.json({
-      model: 'Qwen2.5-0.5B-Instruct',
+      model: LLM_MODEL,
       duration_seconds: Number(durationSec.toFixed(2)),
       prompt,
-      answer,
+      answer: data.message?.content || '',
     });
   } catch (err) {
     endTimer();
     res.status(500).json({ error: err.message });
-  } finally {
-    sequence.dispose();
   }
 });
 
@@ -102,7 +100,7 @@ app.get('/metrics', async (req, res) => {
 });
 
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, async () => {
+app.listen(PORT, () => {
   console.log(`Server berjalan di port ${PORT}`);
-  await initAI();
+  console.log(`Ollama endpoint: ${OLLAMA_URL} | Model: ${LLM_MODEL}`);
 });
