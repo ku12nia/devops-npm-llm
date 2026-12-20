@@ -1,20 +1,16 @@
 # ==============================================================================
-# DEVOPS, GITOPS & OBSERVABILITY LOCAL LAB UNINSTALLER (NON-BLOCKING & SAFE)
+# DEVOPS, GITOPS, AI-INFRA & OBSERVABILITY LOCAL LAB UNINSTALLER (NON-BLOCKING & SAFE)
 #
 # Usage:
-#   .\scripts\powershell\uninstall.ps1                  -> Full cleanup (K8s + Docker Compose)
-#   .\scripts\powershell\uninstall.ps1 -ScaleDown       -> Matikan semua pod & Compose (data/PVC aman)
-#   .\scripts\powershell\uninstall.ps1 -ScaleUp         -> Nyalakan kembali semua pod & Compose
+#   .\scripts\powershell\uninstall.ps1                  -> Full cleanup (K8s + Ollama + Docker Compose)
+#   .\scripts\powershell\uninstall.ps1 -ScaleDown       -> Matikan semua pod, Ollama & Compose (data/PVC aman)
+#   .\scripts\powershell\uninstall.ps1 -ScaleUp         -> Nyalakan kembali semua pod, Ollama & Compose
 #   .\scripts\powershell\uninstall.ps1 -OnlyArgoSamples -> Hapus resource sample ArgoCD saja
-#   .\scripts\powershell\uninstall.ps1 -KeepMonitoring  -> Hapus semua kecuali Monitoring & pgAdmin
-#   .\scripts\powershell\uninstall.ps1 -KeepIngress     -> Hapus semua kecuali Ingress-Nginx
 # ==============================================================================
 param (
     [switch]$ScaleDown,
     [switch]$ScaleUp,
-    [switch]$OnlyArgoSamples,
-    [switch]$KeepIngress,
-    [switch]$KeepMonitoring
+    [switch]$OnlyArgoSamples
 )
 
 $ErrorActionPreference = "Continue"
@@ -114,7 +110,7 @@ function Remove-ArgoSampleResources {
         }
     }
 
-    $protectedNs = @("kube-system", "kube-public", "kube-node-lease", "ingress-nginx", "vault", "monitoring")
+    $protectedNs = @("kube-system", "kube-public", "kube-node-lease", "ingress-nginx", "vault", "monitoring", $MinioNs, $AiInfraNs)
     $allNs = kubectl get ns -o jsonpath='{.items[*].metadata.name}' 2>$null
     if ($allNs) {
         foreach ($ns in ($allNs -split "\s+")) {
@@ -156,6 +152,8 @@ if (Test-Path $EnvFile) {
 
 $KubeContext    = if ($env:KUBE_CONTEXT) { $env:KUBE_CONTEXT } else { "docker-desktop" }
 $MonNs          = if ($env:NAMESPACE) { $env:NAMESPACE } else { "monitoring" }
+$MinioNs        = if ($env:MINIO_NAMESPACE) { $env:MINIO_NAMESPACE } else { "devops" }
+$AiInfraNs      = "ai-infra"
 $MonReleaseMin  = if ($env:RELEASE_MINIO) { $env:RELEASE_MINIO } else { "minio" }
 $MonReleaseProm = if ($env:RELEASE_PROM) { $env:RELEASE_PROM } else { "kube-prom" }
 $MonReleaseTha  = if ($env:RELEASE_THANOS) { $env:RELEASE_THANOS } else { "thanos" }
@@ -175,18 +173,24 @@ if (Get-Command kubectl -ErrorAction SilentlyContinue) {
 }
 
 # ==============================================================================
-# MODE HIBERNATE: SCALE-DOWN (Matikan Pod & Compose Tanpa Hapus Data/PVC)
+# MODE HIBERNATE: SCALE-DOWN (Matikan Pod, Ollama & Compose Tanpa Hapus Data/PVC)
 # ==============================================================================
 if ($ScaleDown) {
-    Write-Phase "MODE SCALE-DOWN: HIBERNATE LAB (PVC, BUCKET & VOLUMES PRESERVED)"
+    Write-Phase "MODE SCALE-DOWN: HIBERNATE LAB (PVC, BUCKET, OLLAMA MODELS & VOLUMES PRESERVED)"
 
     if ($K8sAvailable) {
-        if (-not $KeepMonitoring) {
-            Write-Log "Scale-down Prometheus CR, Monitoring & PGAdmin di '$MonNs' ke 0..." -ForegroundColor Yellow
-            kubectl patch prometheus --all -n $MonNs --type='merge' -p '{"spec":{"replicas":0}}' 2>$null | Out-Null
-            kubectl scale deployment --all --replicas=0 -n $MonNs 2>$null | Out-Null
-            kubectl scale statefulset --all --replicas=0 -n $MonNs 2>$null | Out-Null
-        }
+        Write-Log "Scale-down Prometheus CR, Monitoring & PGAdmin di '$MonNs' ke 0..." -ForegroundColor Yellow
+        kubectl patch prometheus --all -n $MonNs --type='merge' -p '{"spec":{"replicas":0}}' 2>$null | Out-Null
+        kubectl scale deployment --all --replicas=0 -n $MonNs 2>$null | Out-Null
+        kubectl scale statefulset --all --replicas=0 -n $MonNs 2>$null | Out-Null
+
+        Write-Log "Scale-down MinIO di namespace '$MinioNs' ke 0..." -ForegroundColor Yellow
+        kubectl scale deployment --all --replicas=0 -n $MinioNs 2>$null | Out-Null
+        kubectl scale statefulset --all --replicas=0 -n $MinioNs 2>$null | Out-Null
+
+        Write-Log "Scale-down AI-Infra di namespace '$AiInfraNs' ke 0..." -ForegroundColor Yellow
+        kubectl scale deployment --all --replicas=0 -n $AiInfraNs 2>$null | Out-Null
+        kubectl scale statefulset --all --replicas=0 -n $AiInfraNs 2>$null | Out-Null
 
         Write-Log "Scale-down Argo CD & HashiCorp Vault ke 0..." -ForegroundColor Yellow
         kubectl scale deployment --all --replicas=0 -n argocd 2>$null | Out-Null
@@ -194,31 +198,39 @@ if ($ScaleDown) {
         kubectl scale statefulset --all --replicas=0 -n vault 2>$null | Out-Null
         kubectl scale deployment --all --replicas=0 -n vault 2>$null | Out-Null
 
-        if (-not $KeepIngress) {
-            Write-Log "Scale-down Ingress-Nginx Controller ke 0..." -ForegroundColor Yellow
-            kubectl scale deployment --all --replicas=0 -n ingress-nginx 2>$null | Out-Null
+        Write-Log "Scale-down Ingress-Nginx Controller ke 0..." -ForegroundColor Yellow
+        kubectl scale deployment --all --replicas=0 -n ingress-nginx 2>$null | Out-Null
+    }
+
+    if (Get-Command docker -ErrorAction SilentlyContinue) {
+        Write-Log "Stopping Ollama container ('ollama-llm')..." -ForegroundColor Yellow
+        docker stop ollama-llm 2>$null | Out-Null
+
+        if (Test-Path $ComposeFile) {
+            Write-Log "Stopping Docker Compose containers '$ComposeProj' (tanpa menghapus container/volume)..." -ForegroundColor Yellow
+            docker compose -f $ComposeFile --env-file $EnvFile --project-directory $ProjectRoot -p $ComposeProj stop 2>$null | Out-Null
         }
     }
 
-    if ((Get-Command docker -ErrorAction SilentlyContinue) -and (Test-Path $ComposeFile)) {
-        Write-Log "Stopping Docker Compose containers '$ComposeProj' (tanpa menghapus container/volume)..." -ForegroundColor Yellow
-        docker compose -f $ComposeFile --env-file $EnvFile --project-directory $ProjectRoot -p $ComposeProj stop 2>$null | Out-Null
-    }
-
-    Write-Log "[OK] Seluruh lab berhasil di-hibernate! Bucket MinIO, Vault PVC, dan Docker volumes tetap aman." -ForegroundColor Green
+    Write-Log "[OK] Seluruh lab berhasil di-hibernate! Bucket MinIO, Vault PVC, model Ollama, dan Docker volumes tetap aman." -ForegroundColor Green
     Write-Log "Jalankan '.\scripts\powershell\uninstall.ps1 -ScaleUp' untuk menghidupkan kembali." -ForegroundColor Cyan
     exit 0
 }
 
 # ==============================================================================
-# MODE WAKE-UP: SCALE-UP (Hidupkan Kembali Seluruh Pod & Docker Compose)
+# MODE WAKE-UP: SCALE-UP (Hidupkan Kembali Seluruh Pod, Ollama & Docker Compose)
 # ==============================================================================
 if ($ScaleUp) {
     Write-Phase "MODE SCALE-UP: MENGHIDUPKAN KEMBALI SELURUH LAB"
 
-    if ((Get-Command docker -ErrorAction SilentlyContinue) -and (Test-Path $ComposeFile)) {
-        Write-Log "Starting Docker Compose containers '$ComposeProj'..." -ForegroundColor Cyan
-        docker compose -f $ComposeFile --env-file $EnvFile --project-directory $ProjectRoot -p $ComposeProj start 2>$null | Out-Null
+    if (Get-Command docker -ErrorAction SilentlyContinue) {
+        Write-Log "Starting Ollama container ('ollama-llm')..." -ForegroundColor Cyan
+        docker start ollama-llm 2>$null | Out-Null
+
+        if (Test-Path $ComposeFile) {
+            Write-Log "Starting Docker Compose containers '$ComposeProj'..." -ForegroundColor Cyan
+            docker compose -f $ComposeFile --env-file $EnvFile --project-directory $ProjectRoot -p $ComposeProj start 2>$null | Out-Null
+        }
     }
 
     if ($K8sAvailable) {
@@ -231,9 +243,13 @@ if ($ScaleUp) {
         kubectl scale deployment --all --replicas=1 -n argocd 2>$null | Out-Null
         kubectl scale statefulset --all --replicas=1 -n argocd 2>$null | Out-Null
 
-        Write-Log "Scale-up MinIO terlebih dahulu sebelum Thanos & Prometheus..." -ForegroundColor Cyan
-        kubectl scale deployment $MonReleaseMin --replicas=1 -n $MonNs 2>$null | Out-Null
-        kubectl rollout status deployment/$MonReleaseMin -n $MonNs --timeout=120s 2>$null | Out-Null
+        Write-Log "Scale-up AI-Infra di namespace '$AiInfraNs'..." -ForegroundColor Cyan
+        kubectl scale deployment --all --replicas=1 -n $AiInfraNs 2>$null | Out-Null
+        kubectl scale statefulset --all --replicas=1 -n $AiInfraNs 2>$null | Out-Null
+
+        Write-Log "Scale-up MinIO di '$MinioNs' terlebih dahulu sebelum Thanos & Prometheus..." -ForegroundColor Cyan
+        kubectl scale deployment $MonReleaseMin --replicas=1 -n $MinioNs 2>$null | Out-Null
+        kubectl rollout status deployment/$MonReleaseMin -n $MinioNs --timeout=120s 2>$null | Out-Null
 
         kubectl scale deployment --all --replicas=1 -n $MonNs 2>$null | Out-Null
         kubectl scale statefulset --all --replicas=1 -n $MonNs 2>$null | Out-Null
@@ -248,7 +264,7 @@ if ($ScaleUp) {
 # MODE KHUSUS: HAPUS RESOURCE SAMPLE ARGOCD SAJA
 # ==============================================================================
 if ($OnlyArgoSamples) {
-    Write-Phase "CLEANING ARGOCD SAMPLE RESOURCES ONLY (MONITORING PRESERVED)"
+    Write-Phase "CLEANING ARGOCD SAMPLE RESOURCES ONLY (MONITORING, MINIO & AI-INFRA PRESERVED)"
     if ($K8sAvailable) {
         Remove-ArgoSampleResources -RemoveArgoCore $false
         Write-Log "[OK] ArgoCD sample applications, projects, and sample namespaces removed." -ForegroundColor Green
@@ -270,9 +286,9 @@ if ($K8sAvailable) {
 }
 
 # ==============================================================================
-# PHASE 2: REMOVING VAULT, LEGACY PGADMIN & ARTEMIS
+# PHASE 2: REMOVING VAULT, AI-INFRA, LEGACY PGADMIN & ARTEMIS
 # ==============================================================================
-Write-Phase "PHASE 2: REMOVING VAULT, LEGACY PGADMIN & ARTEMIS"
+Write-Phase "PHASE 2: REMOVING VAULT, AI-INFRA, LEGACY PGADMIN & ARTEMIS"
 if ($K8sAvailable) {
     Invoke-HelmUninstallFast -ReleaseName "vault" -Namespace "vault"
     Invoke-HelmUninstallFast -ReleaseName "pgadmin" -Namespace "default"
@@ -287,45 +303,41 @@ if ($K8sAvailable) {
 
     Remove-NamespaceForce -NsName "vault"
     Remove-NamespaceForce -NsName "artemis"
-    Write-Log "[OK] Vault, legacy PGAdmin & Artemis cleanup completed." -ForegroundColor Green
+    Remove-NamespaceForce -NsName $AiInfraNs
+    Write-Log "[OK] Vault, AI-Infra, legacy PGAdmin & Artemis cleanup completed." -ForegroundColor Green
 }
 
 # ==============================================================================
-# PHASE 3: REMOVING MONITORING & PGADMIN STACK ($MonNs)
+# PHASE 3: REMOVING MONITORING, PGADMIN ($MonNs) & MINIO ($MinioNs)
 # ==============================================================================
-Write-Phase "PHASE 3: REMOVING MONITORING & PGADMIN STACK ($MonNs)"
-if (-not $KeepMonitoring) {
-    if ($K8sAvailable) {
-        foreach ($rel in @($MonReleaseTha, $MonReleaseProm, $MonReleaseMin, "prometheus-stack", "pgadmin")) {
-            Invoke-HelmUninstallFast -ReleaseName $rel -Namespace $MonNs
-        }
-        kubectl delete secret thanos-objstore-config -n $MonNs --ignore-not-found=true --force --grace-period=0 2>$null | Out-Null
-        Remove-NamespaceForce -NsName $MonNs
-
-        $PromCrds = kubectl get crd -o name 2>$null | Where-Object { $_ -match "monitoring\.coreos\.com" }
-        if ($PromCrds) {
-            $PromCrds | ForEach-Object { kubectl delete $_ --ignore-not-found=true --wait=false 2>$null | Out-Null }
-        }
+Write-Phase "PHASE 3: REMOVING MONITORING ($MonNs) & MINIO ($MinioNs)"
+if ($K8sAvailable) {
+    foreach ($rel in @($MonReleaseTha, $MonReleaseProm, "prometheus-stack", "pgadmin")) {
+        Invoke-HelmUninstallFast -ReleaseName $rel -Namespace $MonNs
     }
-    Write-Log "[OK] Monitoring & PGAdmin stack cleanup completed." -ForegroundColor Green
-} else {
-    Write-Log "[SKIP] Skipping monitoring & PGAdmin cleanup (-KeepMonitoring active)." -ForegroundColor Yellow
+    Invoke-HelmUninstallFast -ReleaseName $MonReleaseMin -Namespace $MinioNs
+
+    kubectl delete secret thanos-objstore-config -n $MonNs --ignore-not-found=true --force --grace-period=0 2>$null | Out-Null
+    Remove-NamespaceForce -NsName $MonNs
+    Remove-NamespaceForce -NsName $MinioNs
+
+    $PromCrds = kubectl get crd -o name 2>$null | Where-Object { $_ -match "monitoring\.coreos\.com" }
+    if ($PromCrds) {
+        $PromCrds | ForEach-Object { kubectl delete $_ --ignore-not-found=true --wait=false 2>$null | Out-Null }
+    }
 }
+Write-Log "[OK] Monitoring, PGAdmin & MinIO ($MinioNs) stack cleanup completed." -ForegroundColor Green
 
 # ==============================================================================
 # PHASE 4: REMOVING INGRESS-NGINX
 # ==============================================================================
 Write-Phase "PHASE 4: REMOVING INGRESS-NGINX CONTROLLER"
-if (-not $KeepIngress) {
-    if ($K8sAvailable) {
-        Invoke-HelmUninstallFast -ReleaseName "ingress-nginx" -Namespace "ingress-nginx"
-        kubectl delete validatingwebhookconfiguration ingress-nginx-admission --ignore-not-found=true --wait=false 2>$null | Out-Null
-        Remove-NamespaceForce -NsName "ingress-nginx"
-    }
-    Write-Log "[OK] Ingress-Nginx cleanup completed." -ForegroundColor Green
-} else {
-    Write-Log "[SKIP] Skipping Ingress-Nginx cleanup (-KeepIngress active)." -ForegroundColor Yellow
+if ($K8sAvailable) {
+    Invoke-HelmUninstallFast -ReleaseName "ingress-nginx" -Namespace "ingress-nginx"
+    kubectl delete validatingwebhookconfiguration ingress-nginx-admission --ignore-not-found=true --wait=false 2>$null | Out-Null
+    Remove-NamespaceForce -NsName "ingress-nginx"
 }
+Write-Log "[OK] Ingress-Nginx cleanup completed." -ForegroundColor Green
 
 # ==============================================================================
 # PHASE 5: CLEANING LOCAL TEMP FILES & GENERATED MANIFESTS
@@ -340,7 +352,7 @@ foreach ($file in @("vault-keys.json", "argo-patch.json")) {
 }
 
 $GeneratedMonDir = Join-Path $ProjectRoot "k8s\monitoring"
-if (-not $KeepMonitoring -and (Test-Path $GeneratedMonDir)) {
+if (Test-Path $GeneratedMonDir) {
     Remove-Item -Path $GeneratedMonDir -Recurse -Force -ErrorAction SilentlyContinue
     Write-Log "[DEL] Removed generated manifests: $GeneratedMonDir" -ForegroundColor Yellow
 }
@@ -357,10 +369,13 @@ foreach ($extraPath in @(
 }
 
 # ==============================================================================
-# PHASE 6: STOPPING DOCKER COMPOSE SERVICES (VOLUMES PRESERVED)
+# PHASE 6: STOPPING OLLAMA & DOCKER COMPOSE SERVICES (VOLUMES PRESERVED)
 # ==============================================================================
-Write-Phase "PHASE 6: STOPPING DOCKER COMPOSE SERVICES (VOLUMES PRESERVED)"
+Write-Phase "PHASE 6: STOPPING OLLAMA & DOCKER COMPOSE SERVICES (VOLUMES PRESERVED)"
 if (Get-Command docker -ErrorAction SilentlyContinue) {
+    Write-Log "Stopping Ollama container ('ollama-llm')..." -ForegroundColor Cyan
+    docker stop ollama-llm 2>$null | Out-Null
+
     if (Test-Path $ComposeFile) {
         Write-Log "Stopping Docker Compose stack '$ComposeProj'..." -ForegroundColor Cyan
         docker compose -f $ComposeFile --env-file $EnvFile --project-directory $ProjectRoot -p $ComposeProj down --remove-orphans 2>$null | Out-Null
@@ -371,10 +386,10 @@ if (Get-Command docker -ErrorAction SilentlyContinue) {
         docker rm -f $leftoverIds 2>$null | Out-Null
     }
 
-    Write-Log "[OK] Docker Compose stack '$ComposeProj' stopped & removed (volumes preserved)." -ForegroundColor Green
+    Write-Log "[OK] Ollama & Docker Compose stack '$ComposeProj' stopped (volumes preserved)." -ForegroundColor Green
     docker logout 2>$null | Out-Null
 }
 
 Write-Host "`n==================================================================" -ForegroundColor Green
-Write-Host " [OK] CLEANUP COMPLETED! (Terraform CLI & Docker Volumes Preserved)" -ForegroundColor Green
+Write-Host " [OK] CLEANUP COMPLETED! (Ollama Models & Docker Volumes Preserved)" -ForegroundColor Green
 Write-Host "==================================================================" -ForegroundColor Green
