@@ -543,6 +543,23 @@ kubectl patch application node-app-dev -n argocd --type merge -p "{\"metadata\":
 # 4. Verify Argo CD Sync Status, HPA & Pod Health
 kubectl get application node-app-dev -n argocd -o jsonpath="{range .status.resources[*]}{.kind}{'\t'}{.name}{'\t'}{.health.status}{'\t'}{.health.message}{'\n'}{end}"
 kubectl get hpa,pods -n dev-apps
+
+Catetan
+kubectl scale deploy node-app -n staging-apps --replicas=0
+kubectl scale deploy node-app -n prod-apps --replicas=0
+
+kubectl scale deploy kube-prom-grafana -n monitoring --replicas=0
+kubectl scale deploy kube-prom-kube-prometheus-operator -n monitoring --replicas=0
+kubectl scale deploy kube-prom-kube-state-metrics -n monitoring --replicas=0
+kubectl scale deploy minio -n monitoring --replicas=0
+kubectl scale deploy thanos-compactor -n monitoring --replicas=0
+kubectl scale deploy thanos-query -n monitoring --replicas=0
+
+kubectl scale statefulset prometheus-kube-prom-kube-prometheus-prometheus -n monitoring --replicas=0
+kubectl scale statefulset thanos-storegateway -n monitoring --replicas=0
+
+docker build -t ku12nia/nodejs:sre-copilot ./src
+
 ```
 
 ---
