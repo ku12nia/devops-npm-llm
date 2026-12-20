@@ -4,7 +4,7 @@
 # Stack 3 (Continuous Development / Deployment for Autonomous SRE Co-Pilot Architecture):
 #   - Host Docker : Ollama (qwen3:8b + RTX 4050)
 #   - K8s Core    : Ingress Nginx, kube-system (metrics-server), ArgoCD.
-#   - K8s MinIO   : MinIO (S3 Backend) di namespace 'minio'
+#   - K8s DevOps  : MinIO (S3 Backend) + HashiCorp Vault di namespace 'devops'
 #   - K8s AI-Infra: PostgreSQL (pgvector), PgAdmin 4, Redis, Langfuse
 #   - K8s Apps    : Node.js (RAG + MCP SRE Agent Tools) di dev-apps
 # ==============================================================================
@@ -533,12 +533,19 @@ if ($msArgs -notmatch "--kubelet-insecure-tls") {
     Write-Log "[OK] metrics-server already configured with --kubelet-insecure-tls." -ForegroundColor Green
 }
 
+# Re-apply Docker Compose Ingress setelah Ingress-Nginx Controller benar-benar ready
+$ComposeBridgePath = Join-Path $ProjectRoot "k8s\compose-ingress\docker-compose-ingress.yaml"
+if (Test-Path $ComposeBridgePath) {
+    kubectl apply -f $ComposeBridgePath | Out-Null
+    Write-Log "[OK] Docker Compose Ingress re-applied ($HostJenkins, $HostNexus, $HostSonarQube)." -ForegroundColor Green
+}
+
 kubectl rollout status deployment/metrics-server -n kube-system --timeout=120s | Out-Null
 Write-Log "[OK] Metrics-Server ready in namespace 'kube-system'." -ForegroundColor Green
 
 
 # ==============================================================================
-# PHASE 4: ARGO CD SETUP (HELM RINGAN, PASSWORD .ENV & INGRESS)
+# PHASE 4: ARGO CD SETUP + INGRESS
 # ==============================================================================
 Write-Phase "PHASE 4: ARGO CD SETUP, CRD FIX & INGRESS"
 
@@ -648,6 +655,15 @@ kubectl rollout status deploy/argocd-server -n argocd --timeout=120s
 
 Write-Log "[OK] ArgoCD configured at http://$HostArgoCD (password from .env, namespace 'argocd')." -ForegroundColor Green
 
+# Daftarkan & trigger sync semua aplikasi ArgoCD dari application.yaml
+$AppManifest = Join-Path $ProjectRoot "k8s\argocd\application.yaml"
+if (Test-Path $AppManifest) {
+    Write-Log "Mendaftarkan ArgoCD Applications dari $AppManifest..." -ForegroundColor Cyan
+    kubectl apply -f $AppManifest | Out-Null
+    Write-Log "[OK] ArgoCD Applications (node-app-dev, staging, prod) terdaftar (auto-sync aktif)." -ForegroundColor Green
+} else {
+    Write-Log "[WARN] Manifest tidak ditemukan di $AppManifest, melewati registrasi aplikasi." -ForegroundColor Yellow
+}
 
 # ==============================================================================
 # PHASE 5: PGADMIN SETUP IN MONITORING NAMESPACE ($MonNs)
@@ -692,19 +708,19 @@ kubectl apply -f $PgAdminIngressPath | Out-Null
 Write-Log "[OK] PGAdmin Ingress configured at http://$HostPgAdmin." -ForegroundColor Green
 
 # ==============================================================================
-# PHASE 6: HASHICORP VAULT (Idempotent Deploy, Auto-Unseal & Secret Sync)
+# PHASE 6: HASHICORP VAULT IN '$MinioNs' (Idempotent Deploy, Auto-Unseal & Secret Sync)
 # ==============================================================================
 $vaultRootToken = "Skipped (-AiOnly active)"
 if (-not $AiOnly) {
-    Write-Phase "PHASE 6: HASHICORP VAULT"
+    Write-Phase "PHASE 6: HASHICORP VAULT (NAMESPACE: $MinioNs)"
 
     $keyFile = Join-Path $ProjectRoot "vault-keys.json"
 
-    kubectl create namespace vault --dry-run=client -o yaml | kubectl apply -f - | Out-Null
+    kubectl create namespace $MinioNs --dry-run=client -o yaml | kubectl apply -f - | Out-Null
     helm repo add hashicorp https://helm.releases.hashicorp.com --force-update | Out-Null
     helm repo update | Out-Null
 
-    helm upgrade --install vault hashicorp/vault -n vault `
+    helm upgrade --install vault hashicorp/vault -n $MinioNs `
         --set "server.dev.enabled=false" `
         --set "server.dataStorage.enabled=true" `
         --set "server.dataStorage.size=1Gi" `
@@ -715,7 +731,7 @@ if (-not $AiOnly) {
 
     $vaultPodReady = $false
     for ($i = 1; $i -le 60; $i++) {
-        $podPhase = cmd /c "kubectl get pod vault-0 -n vault -o jsonpath={.status.phase} 2>nul"
+        $podPhase = cmd /c "kubectl get pod vault-0 -n $MinioNs -o jsonpath={.status.phase} 2>nul"
         if ($podPhase -and $podPhase.Trim() -eq "Running") {
             $vaultPodReady = $true
             break
@@ -723,16 +739,16 @@ if (-not $AiOnly) {
         Start-Sleep -Seconds 3
     }
     if (-not $vaultPodReady) {
-        Write-Log "[ERROR] Vault pod 'vault-0' did not reach Running state." -ForegroundColor Red
+        Write-Log "[ERROR] Vault pod 'vault-0' di namespace '$MinioNs' did not reach Running state." -ForegroundColor Red
         exit 1
     }
 
     Start-Sleep -Seconds 5
-    $vaultStatusJson = cmd /c "kubectl exec -n vault vault-0 -- vault status -format=json 2>nul"
+    $vaultStatusJson = cmd /c "kubectl exec -n $MinioNs vault-0 -- vault status -format=json 2>nul"
     $vaultStatus     = ($vaultStatusJson -join "`n") | ConvertFrom-Json
 
     if (-not $vaultStatus.initialized) {
-        kubectl exec -n vault vault-0 -- vault operator init -key-shares=1 -key-threshold=1 -format=json | Out-File -FilePath $keyFile -Encoding utf8
+        kubectl exec -n $MinioNs vault-0 -- vault operator init -key-shares=1 -key-threshold=1 -format=json | Out-File -FilePath $keyFile -Encoding utf8
     } elseif (-not (Test-Path $keyFile) -and (-not [string]::IsNullOrWhiteSpace($env:VAULT_BACKUP_JSON))) {
         $env:VAULT_BACKUP_JSON | Out-File -FilePath $keyFile -Encoding utf8
     }
@@ -741,17 +757,17 @@ if (-not $AiOnly) {
     $unsealKey      = $vaultKeys.unseal_keys_b64[0]
     $vaultRootToken = $vaultKeys.root_token
 
-    $vaultStatusJson = cmd /c "kubectl exec -n vault vault-0 -- vault status -format=json 2>nul"
+    $vaultStatusJson = cmd /c "kubectl exec -n $MinioNs vault-0 -- vault status -format=json 2>nul"
     $vaultStatus     = ($vaultStatusJson -join "`n") | ConvertFrom-Json
     if ($vaultStatus.sealed) {
-        kubectl exec -n vault vault-0 -- vault operator unseal $unsealKey | Out-Null
+        kubectl exec -n $MinioNs vault-0 -- vault operator unseal $unsealKey | Out-Null
     }
 
-    kubectl exec -n vault vault-0 -- vault login $vaultRootToken | Out-Null
-    $secretsListJson = cmd /c "kubectl exec -n vault vault-0 -- vault secrets list -format=json 2>nul"
+    kubectl exec -n $MinioNs vault-0 -- vault login $vaultRootToken | Out-Null
+    $secretsListJson = cmd /c "kubectl exec -n $MinioNs vault-0 -- vault secrets list -format=json 2>nul"
     $secretsList     = ($secretsListJson -join "`n") | ConvertFrom-Json
     if (-not $secretsList.'secret/') {
-        kubectl exec -n vault vault-0 -- vault secrets enable -path=secret -version=2 kv | Out-Null
+        kubectl exec -n $MinioNs vault-0 -- vault secrets enable -path=secret -version=2 kv | Out-Null
     }
 
     $secretsMap = @{
@@ -780,10 +796,10 @@ if (-not $AiOnly) {
             }
         }
         if ($hasValues) {
-            kubectl exec -n vault vault-0 -- vault @kvArgs | Out-Null
+            kubectl exec -n $MinioNs vault-0 -- vault @kvArgs | Out-Null
         }
     }
-    Write-Log "[OK] Vault ready and credentials synced from .env." -ForegroundColor Green
+    Write-Log "[OK] Vault ready in '$MinioNs' and credentials synced from .env." -ForegroundColor Green
 
     $VaultIngressPath = Join-Path $ProjectRoot "k8s\vault-ingress.yaml"
     $VaultIngressContent = @"
@@ -791,7 +807,7 @@ apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
   name: vault-ingress
-  namespace: vault
+  namespace: $MinioNs
   annotations:
     nginx.ingress.kubernetes.io/backend-protocol: "HTTP"
 spec:
@@ -810,7 +826,7 @@ spec:
 "@
     Set-Content -Path $VaultIngressPath -Value $VaultIngressContent -Encoding UTF8
     kubectl apply -f $VaultIngressPath | Out-Null
-    Write-Log "[OK] Vault UI Ingress configured at http://$HostVault." -ForegroundColor Green
+    Write-Log "[OK] Vault UI Ingress configured at http://$HostVault (NS: $MinioNs)." -ForegroundColor Green
 } else {
     Write-Log "[SKIP] Skipping HashiCorp Vault (-AiOnly active)." -ForegroundColor Yellow
 }
@@ -870,8 +886,8 @@ if (-not $AiOnly) {
         else { $envContent = $envContent.TrimEnd() + "`nSONAR_TOKEN=$sonarToken" }
         Set-Content -Path $envFilePath -Value $envContent -Encoding utf8
 
-        kubectl exec -n vault vault-0 -- vault kv put secret/sonarqube url="http://sonarqube:9000" password="$SonarPass" token="$sonarToken" | Out-Null
-        Write-Log "[OK] SonarQube configured & synced to Vault." -ForegroundColor Green
+        kubectl exec -n $MinioNs vault-0 -- vault kv put secret/sonarqube url="http://sonarqube:9000" password="$SonarPass" token="$sonarToken" | Out-Null
+        Write-Log "[OK] SonarQube configured & synced to Vault ($MinioNs)." -ForegroundColor Green
     } catch {
         Write-Log "[ERROR] Failed to generate SonarQube token: $_" -ForegroundColor Red
     }
@@ -1282,7 +1298,7 @@ if (-not $AiOnly) {
     Write-Log "   Credentials     : $jenkinsInitPass" -ForegroundColor Green
     Write-Log " - Nexus 3         : http://$HostNexus (User: admin, Pass: $NexusPass)" -ForegroundColor Green
     Write-Log " - SonarQube       : http://$HostSonarQube (User: admin, Pass: $SonarPass)" -ForegroundColor Green
-    Write-Log " - HashiCorp Vault : http://$HostVault (Token: $vaultRootToken | NS: vault)" -ForegroundColor Green
+    Write-Log " - HashiCorp Vault : http://$HostVault (Token: $vaultRootToken | NS: $MinioNs)" -ForegroundColor Green
     Write-Log " - PostgreSQL      : localhost:5432 (User: postgres, Pass: $PgPass)"
     Write-Log " - App (Stg/Prod)  : http://$HostAppStaging | http://$HostAppProd"
 }

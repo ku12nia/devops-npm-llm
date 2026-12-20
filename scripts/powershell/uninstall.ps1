@@ -184,7 +184,7 @@ if ($ScaleDown) {
         kubectl scale deployment --all --replicas=0 -n $MonNs 2>$null | Out-Null
         kubectl scale statefulset --all --replicas=0 -n $MonNs 2>$null | Out-Null
 
-        Write-Log "Scale-down MinIO di namespace '$MinioNs' ke 0..." -ForegroundColor Yellow
+        Write-Log "Scale-down MinIO & HashiCorp Vault di namespace '$MinioNs' ke 0..." -ForegroundColor Yellow
         kubectl scale deployment --all --replicas=0 -n $MinioNs 2>$null | Out-Null
         kubectl scale statefulset --all --replicas=0 -n $MinioNs 2>$null | Out-Null
 
@@ -192,11 +192,9 @@ if ($ScaleDown) {
         kubectl scale deployment --all --replicas=0 -n $AiInfraNs 2>$null | Out-Null
         kubectl scale statefulset --all --replicas=0 -n $AiInfraNs 2>$null | Out-Null
 
-        Write-Log "Scale-down Argo CD & HashiCorp Vault ke 0..." -ForegroundColor Yellow
+        Write-Log "Scale-down Argo CD ke 0..." -ForegroundColor Yellow
         kubectl scale deployment --all --replicas=0 -n argocd 2>$null | Out-Null
         kubectl scale statefulset --all --replicas=0 -n argocd 2>$null | Out-Null
-        kubectl scale statefulset --all --replicas=0 -n vault 2>$null | Out-Null
-        kubectl scale deployment --all --replicas=0 -n vault 2>$null | Out-Null
 
         Write-Log "Scale-down Ingress-Nginx Controller ke 0..." -ForegroundColor Yellow
         kubectl scale deployment --all --replicas=0 -n ingress-nginx 2>$null | Out-Null
@@ -237,9 +235,7 @@ if ($ScaleUp) {
         Write-Log "Scale-up Ingress-Nginx Controller..." -ForegroundColor Cyan
         kubectl scale deployment --all --replicas=1 -n ingress-nginx 2>$null | Out-Null
 
-        Write-Log "Scale-up HashiCorp Vault & Argo CD..." -ForegroundColor Cyan
-        kubectl scale deployment --all --replicas=1 -n vault 2>$null | Out-Null
-        kubectl scale statefulset --all --replicas=1 -n vault 2>$null | Out-Null
+        Write-Log "Scale-up Argo CD..." -ForegroundColor Cyan
         kubectl scale deployment --all --replicas=1 -n argocd 2>$null | Out-Null
         kubectl scale statefulset --all --replicas=1 -n argocd 2>$null | Out-Null
 
@@ -247,8 +243,9 @@ if ($ScaleUp) {
         kubectl scale deployment --all --replicas=1 -n $AiInfraNs 2>$null | Out-Null
         kubectl scale statefulset --all --replicas=1 -n $AiInfraNs 2>$null | Out-Null
 
-        Write-Log "Scale-up MinIO di '$MinioNs' terlebih dahulu sebelum Thanos & Prometheus..." -ForegroundColor Cyan
-        kubectl scale deployment $MonReleaseMin --replicas=1 -n $MinioNs 2>$null | Out-Null
+        Write-Log "Scale-up HashiCorp Vault & MinIO di '$MinioNs'..." -ForegroundColor Cyan
+        kubectl scale statefulset --all --replicas=1 -n $MinioNs 2>$null | Out-Null
+        kubectl scale deployment --all --replicas=1 -n $MinioNs 2>$null | Out-Null
         kubectl rollout status deployment/$MonReleaseMin -n $MinioNs --timeout=120s 2>$null | Out-Null
 
         kubectl scale deployment --all --replicas=1 -n $MonNs 2>$null | Out-Null
@@ -264,7 +261,7 @@ if ($ScaleUp) {
 # MODE KHUSUS: HAPUS RESOURCE SAMPLE ARGOCD SAJA
 # ==============================================================================
 if ($OnlyArgoSamples) {
-    Write-Phase "CLEANING ARGOCD SAMPLE RESOURCES ONLY (MONITORING, MINIO & AI-INFRA PRESERVED)"
+    Write-Phase "CLEANING ARGOCD SAMPLE RESOURCES ONLY (MONITORING, DEVOPS & AI-INFRA PRESERVED)"
     if ($K8sAvailable) {
         Remove-ArgoSampleResources -RemoveArgoCore $false
         Write-Log "[OK] ArgoCD sample applications, projects, and sample namespaces removed." -ForegroundColor Green
@@ -286,10 +283,11 @@ if ($K8sAvailable) {
 }
 
 # ==============================================================================
-# PHASE 2: REMOVING VAULT, AI-INFRA, LEGACY PGADMIN & ARTEMIS
+# PHASE 2: REMOVING VAULT ($MinioNs + legacy 'vault'), AI-INFRA, LEGACY PGADMIN & ARTEMIS
 # ==============================================================================
-Write-Phase "PHASE 2: REMOVING VAULT, AI-INFRA, LEGACY PGADMIN & ARTEMIS"
+Write-Phase "PHASE 2: REMOVING VAULT ($MinioNs), AI-INFRA, LEGACY PGADMIN & ARTEMIS"
 if ($K8sAvailable) {
+    Invoke-HelmUninstallFast -ReleaseName "vault" -Namespace $MinioNs
     Invoke-HelmUninstallFast -ReleaseName "vault" -Namespace "vault"
     Invoke-HelmUninstallFast -ReleaseName "pgadmin" -Namespace "default"
     Invoke-HelmUninstallFast -ReleaseName "artemis" -Namespace "artemis"
@@ -308,9 +306,9 @@ if ($K8sAvailable) {
 }
 
 # ==============================================================================
-# PHASE 3: REMOVING MONITORING, PGADMIN ($MonNs) & MINIO ($MinioNs)
+# PHASE 3: REMOVING MONITORING, PGADMIN ($MonNs) & DEVOPS/MINIO ($MinioNs)
 # ==============================================================================
-Write-Phase "PHASE 3: REMOVING MONITORING ($MonNs) & MINIO ($MinioNs)"
+Write-Phase "PHASE 3: REMOVING MONITORING ($MonNs) & DEVOPS/MINIO ($MinioNs)"
 if ($K8sAvailable) {
     foreach ($rel in @($MonReleaseTha, $MonReleaseProm, "prometheus-stack", "pgadmin")) {
         Invoke-HelmUninstallFast -ReleaseName $rel -Namespace $MonNs
@@ -326,7 +324,7 @@ if ($K8sAvailable) {
         $PromCrds | ForEach-Object { kubectl delete $_ --ignore-not-found=true --wait=false 2>$null | Out-Null }
     }
 }
-Write-Log "[OK] Monitoring, PGAdmin & MinIO ($MinioNs) stack cleanup completed." -ForegroundColor Green
+Write-Log "[OK] Monitoring, PGAdmin & DevOps (Vault + MinIO) stack cleanup completed." -ForegroundColor Green
 
 # ==============================================================================
 # PHASE 4: REMOVING INGRESS-NGINX
@@ -340,9 +338,9 @@ if ($K8sAvailable) {
 Write-Log "[OK] Ingress-Nginx cleanup completed." -ForegroundColor Green
 
 # ==============================================================================
-# PHASE 5: CLEANING LOCAL TEMP FILES & GENERATED MANIFESTS
+# PHASE 5: CLEANING LOCAL TEMP FILES
 # ==============================================================================
-Write-Phase "PHASE 5: CLEANING LOCAL TEMP FILES & GENERATED MANIFESTS"
+Write-Phase "PHASE 5: CLEANING LOCAL TEMP FILES"
 foreach ($file in @("vault-keys.json", "argo-patch.json")) {
     $targetFile = Join-Path $ProjectRoot $file
     if (Test-Path $targetFile) {
@@ -350,23 +348,7 @@ foreach ($file in @("vault-keys.json", "argo-patch.json")) {
         Write-Log "[DEL] Removed: $targetFile" -ForegroundColor Yellow
     }
 }
-
-$GeneratedMonDir = Join-Path $ProjectRoot "k8s\monitoring"
-if (Test-Path $GeneratedMonDir) {
-    Remove-Item -Path $GeneratedMonDir -Recurse -Force -ErrorAction SilentlyContinue
-    Write-Log "[DEL] Removed generated manifests: $GeneratedMonDir" -ForegroundColor Yellow
-}
-
-foreach ($extraPath in @(
-    (Join-Path $ProjectRoot "k8s\compose-ingress"),
-    (Join-Path $ProjectRoot "k8s\pgadmin-ingress.yaml"),
-    (Join-Path $ProjectRoot "k8s\vault-ingress.yaml")
-)) {
-    if (Test-Path $extraPath) {
-        Remove-Item -Path $extraPath -Recurse -Force -ErrorAction SilentlyContinue
-        Write-Log "[DEL] Removed: $extraPath" -ForegroundColor Yellow
-    }
-}
+Write-Log "[OK] Generated manifests in k8s\ preserved for quick re-apply." -ForegroundColor Green
 
 # ==============================================================================
 # PHASE 6: STOPPING OLLAMA & DOCKER COMPOSE SERVICES (VOLUMES PRESERVED)
