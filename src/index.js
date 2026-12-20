@@ -2,12 +2,11 @@ import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import client from 'prom-client';
+import * as k8s from '@kubernetes/client-node';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
 app.use(express.json());
-
-// Serve file statis (index.html, css, js) dari folder public/
 app.use(express.static(path.join(__dirname, 'public')));
 
 // --- 1. Setup Prometheus Metrics ---
@@ -28,6 +27,13 @@ const aiInferenceDuration = new client.Histogram({
   registers: [register],
 });
 
+const aiToolCallsTotal = new client.Counter({
+  name: 'node_app_ai_tool_calls_total',
+  help: 'Total pemanggilan tool MCP/K8s oleh LLM',
+  labelNames: ['tool_name'],
+  registers: [register],
+});
+
 app.use((req, res, next) => {
   if (req.path === '/metrics') return next();
   res.on('finish', () => {
@@ -40,56 +46,236 @@ app.use((req, res, next) => {
   next();
 });
 
-// --- 2. Konfigurasi Ollama (GPU) ---
+// --- 2. Lightweight In-Memory Cache (Pengganti Redis untuk Local Lab) ---
+const CACHE_TTL_MS = 5 * 60 * 1000; // 5 menit
+const responseCache = new Map();
+
+function getCachedAnswer(key) {
+  const entry = responseCache.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    responseCache.delete(key);
+    return null;
+  }
+  return entry.data;
+}
+
+function setCachedAnswer(key, data) {
+  if (responseCache.size >= 50) {
+    const oldestKey = responseCache.keys().next().value;
+    responseCache.delete(oldestKey);
+  }
+  responseCache.set(key, { data, expiresAt: Date.now() + CACHE_TTL_MS });
+}
+
+// --- 3. Setup Kubernetes Client (Read-Only) ---
+const kc = new k8s.KubeConfig();
+try {
+  kc.loadFromCluster(); // Saat jalan di dalam Pod Kubernetes
+} catch {
+  kc.loadFromDefault(); // Fallback saat testing lokal via kubeconfig
+}
+const coreV1Api = kc.makeApiClient(k8s.CoreV1Api);
+const autoscalingV2Api = kc.makeApiClient(k8s.AutoscalingV2Api);
+
+// --- 4. Definisi Tools untuk Ollama (Tool Calling / MCP Style) ---
+const sreTools = [
+  {
+    type: 'function',
+    function: {
+      name: 'get_pods_status',
+      description: 'Mengambil daftar dan status pod di namespace Kubernetes tertentu (termasuk yang CrashLoopBackOff, Pending, atau Running).',
+      parameters: {
+        type: 'object',
+        properties: {
+          namespace: { type: 'string', description: 'Nama namespace Kubernetes (default: dev-apps)' },
+        },
+        required: ['namespace'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'get_pod_logs',
+      description: 'Mengambil baris log terakhir dari pod Kubernetes untuk analisis error.',
+      parameters: {
+        type: 'object',
+        properties: {
+          namespace: { type: 'string', description: 'Nama namespace Kubernetes' },
+          pod_name: { type: 'string', description: 'Nama pod yang akan dicek lognya' },
+          tail_lines: { type: 'number', description: 'Jumlah baris log terakhir (maks 50)' },
+        },
+        required: ['namespace', 'pod_name'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'describe_hpa',
+      description: 'Mengecek status dan metrik CPU/Memory pada HorizontalPodAutoscaler (HPA).',
+      parameters: {
+        type: 'object',
+        properties: {
+          namespace: { type: 'string', description: 'Nama namespace Kubernetes' },
+          hpa_name: { type: 'string', description: 'Nama HPA (misal: node-app-hpa)' },
+        },
+        required: ['namespace', 'hpa_name'],
+      },
+    },
+  },
+];
+
+async function executeSreTool(name, args = {}) {
+  aiToolCallsTotal.inc({ tool_name: name });
+  const ns = args.namespace || 'dev-apps';
+
+  try {
+    if (name === 'get_pods_status') {
+      const res = await coreV1Api.listNamespacedPod({ namespace: ns });
+      const items = res.items || res.body?.items || [];
+      return JSON.stringify(
+        items.map((p) => ({
+          name: p.metadata?.name,
+          phase: p.status?.phase,
+          restarts: p.status?.containerStatuses?.[0]?.restartCount || 0,
+          reason: p.status?.containerStatuses?.[0]?.state?.waiting?.reason || null,
+        }))
+      );
+    }
+
+    if (name === 'get_pod_logs') {
+      const tailLines = Math.min(Number(args.tail_lines) || 40, 50);
+      const res = await coreV1Api.readNamespacedPodLog({
+        name: args.pod_name,
+        namespace: ns,
+        tailLines,
+      });
+      return typeof res === 'string' ? res : JSON.stringify(res.body || res);
+    }
+
+    if (name === 'describe_hpa') {
+      const res = await autoscalingV2Api.readNamespacedHorizontalPodAutoscaler({
+        name: args.hpa_name,
+        namespace: ns,
+      });
+      const hpa = res.body || res;
+      return JSON.stringify({
+        name: hpa.metadata?.name,
+        minReplicas: hpa.spec?.minReplicas,
+        maxReplicas: hpa.spec?.maxReplicas,
+        currentReplicas: hpa.status?.currentReplicas,
+        desiredReplicas: hpa.status?.desiredReplicas,
+        currentMetrics: hpa.status?.currentMetrics || 'UNKNOWN (Cek metrics-server & resources.requests)',
+        conditions: hpa.status?.conditions,
+      });
+    }
+
+    return JSON.stringify({ error: `Tool ${name} tidak dikenal` });
+  } catch (err) {
+    return JSON.stringify({ error: `Gagal eksekusi ${name}: ${err.message}` });
+  }
+}
+
+// --- 5. Konfigurasi Ollama (GPU RTX 4050 6GB Optimized) ---
 const OLLAMA_URL = process.env.OLLAMA_URL || 'http://host.docker.internal:11434/api/chat';
 const LLM_MODEL = process.env.LLM_MODEL || 'qwen3:8b';
 
-// --- 3. Routes ---
+async function callOllama(messages, includeTools = true) {
+  const response = await fetch(OLLAMA_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      model: LLM_MODEL,
+      messages,
+      ...(includeTools ? { tools: sreTools } : {}),
+      options: {
+        num_ctx: 4096,       // Jaga agar tetap muat di VRAM 6GB
+        num_predict: 512,
+        temperature: 0.2,    // Lebih deterministik untuk analisis SRE
+        repeat_penalty: 1.15,
+      },
+      stream: false,
+      think: false,
+      keep_alive: '5m',      // Lepas VRAM setelah 5 menit idle
+    }),
+  });
+
+  if (!response.ok) {
+    const errText = await response.text();
+    throw new Error(`Ollama HTTP ${response.status}: ${errText}`);
+  }
+  return response.json();
+}
+
+// --- 6. Routes ---
 app.post('/ask', async (req, res) => {
   const prompt = typeof req.body?.prompt === 'string' && req.body.prompt.trim()
     ? req.body.prompt.trim()
-    : 'Halo! Perkenalkan dirimu secara singkat dalam 1 kalimat.';
+    : 'Cek status semua pod di namespace dev-apps.';
+
+  const bypassCache = Boolean(req.body?.bypass_cache);
+  const cacheKey = prompt.toLowerCase();
+
+  if (!bypassCache) {
+    const cached = getCachedAnswer(cacheKey);
+    if (cached) {
+      return res.json({ ...cached, cached: true, duration_seconds: 0.01 });
+    }
+  }
 
   const endTimer = aiInferenceDuration.startTimer();
+  const usedTools = [];
 
   try {
-    const response = await fetch(OLLAMA_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        model: LLM_MODEL,
-        messages: [
-          {
-            role: 'system',
-            content: 'Jawab pertanyaan secara singkat, padat, dan tuntas dalam 1 paragraf (maksimal 3 kalimat). Jangan gunakan daftar bernomor.',
-          },
-          { role: 'user', content: prompt },
-        ],
-        options: {
-          num_predict: 512,
-          temperature: 0.4,
-          repeat_penalty: 1.2,
-        },
-        stream: false,
-        think: false,
-        keep_alive: -1
-      }),
-    });
+    const messages = [
+      {
+        role: 'system',
+        content:
+          'Kamu adalah Autonomous SRE Co-Pilot. Kamu memiliki akses ke tools Kubernetes read-only (get_pods_status, get_pod_logs, describe_hpa). ' +
+          'Gunakan tool tersebut saat user menanyakan kondisi cluster, pod, log, atau HPA. Berikan jawaban singkat, akurat, dan sertakan akar masalah (RCA) serta saran perbaikan jika ada error.',
+      },
+      { role: 'user', content: prompt },
+    ];
 
-    if (!response.ok) {
-      const errText = await response.text();
-      throw new Error(`Ollama HTTP ${response.status}: ${errText}`);
+    // Step 1: Kirim prompt + daftar tool ke Ollama
+    let data = await callOllama(messages, true);
+    let assistantMessage = data.message;
+
+    // Step 2: Jika LLM memutuskan memanggil tool (maks 1 putaran agar ringan)
+    if (assistantMessage?.tool_calls?.length > 0) {
+      messages.push(assistantMessage);
+
+      for (const tc of assistantMessage.tool_calls) {
+        const fnName = tc.function?.name;
+        const fnArgs = tc.function?.arguments || {};
+        usedTools.push(`${fnName}(${JSON.stringify(fnArgs)})`);
+
+        const toolOutput = await executeSreTool(fnName, fnArgs);
+        messages.push({
+          role: 'tool',
+          content: toolOutput,
+        });
+      }
+
+      // Step 3: Kirim hasil observasi K8s balik ke Ollama TANPA tools untuk dirangkum
+      data = await callOllama(messages, false);
+      assistantMessage = data.message;
     }
 
-    const data = await response.json();
     const durationSec = endTimer();
-
-    res.json({
+    const payload = {
       model: LLM_MODEL,
       duration_seconds: Number(durationSec.toFixed(2)),
+      cached: false,
+      tools_used: usedTools,
       prompt,
-      answer: data.message?.content || '',
-    });
+      answer: assistantMessage?.content || 'Tidak ada jawaban dari model.',
+    };
+
+    setCachedAnswer(cacheKey, payload);
+    res.json(payload);
   } catch (err) {
     endTimer();
     res.status(500).json({ error: err.message });
@@ -103,6 +289,6 @@ app.get('/metrics', async (req, res) => {
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
-  console.log(`Server berjalan di port ${PORT}`);
+  console.log(`SRE Co-Pilot berjalan di port ${PORT}`);
   console.log(`Ollama endpoint: ${OLLAMA_URL} | Model: ${LLM_MODEL}`);
 });

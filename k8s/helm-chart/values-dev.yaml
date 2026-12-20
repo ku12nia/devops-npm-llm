@@ -40,12 +40,16 @@ ingress:
           pathType: Prefix
 
 # ==========================================
-# 5. Security: HashiCorp Vault (Optional Injector)
+# 5. Security: HashiCorp Vault & RBAC
 # ==========================================
 vault:
   enabled: false  # Set to true to enable Vault Agent integration.
   role: "node-app-role"
   secretPath: "secret/data/apps/node-app/config"
+
+serviceAccountName: "sre-copilot-sa"
+rbac:
+  enabled: true
 
 # ==========================================
 # 6. Observability: Prometheus & Thanos

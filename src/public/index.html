@@ -2,20 +2,28 @@
 <html lang="id">
 <head>
   <meta charset="UTF-8">
-  <title>Node.js + Qwen3.5 Local LLM</title>
+  <title>Autonomous SRE Co-Pilot (Local LLM)</title>
   <style>
-    body { font-family: system-ui, sans-serif; max-width: 650px; margin: 40px auto; padding: 0 20px; background: #0f172a; color: #f8fafc; }
+    body { font-family: system-ui, sans-serif; max-width: 720px; margin: 40px auto; padding: 0 20px; background: #0f172a; color: #f8fafc; }
     textarea { width: 100%; height: 90px; padding: 10px; border-radius: 8px; border: 1px solid #334155; background: #1e293b; color: #fff; font-size: 14px; box-sizing: border-box; }
-    button { margin-top: 10px; padding: 10px 20px; background: #3b82f6; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold; }
+    .actions { display: flex; align-items: center; gap: 12px; margin-top: 10px; }
+    button { padding: 10px 20px; background: #3b82f6; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: bold; }
     button:disabled { background: #475569; }
+    label { font-size: 13px; color: #cbd5e1; cursor: pointer; }
     #box { margin-top: 20px; padding: 15px; border-radius: 8px; background: #1e293b; border: 1px solid #334155; white-space: pre-wrap; line-height: 1.5; }
-    .meta { font-size: 12px; color: #94a3b8; margin-top: 8px; }
+    .meta { font-size: 12px; color: #94a3b8; margin-top: 12px; padding-top: 8px; border-top: 1px solid #334155; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .badge { padding: 2px 8px; border-radius: 4px; font-size: 11px; font-weight: bold; }
+    .badge-tool { background: #0369a1; color: #e0f2fe; }
+    .badge-cache { background: #15803d; color: #dcfce7; }
   </style>
 </head>
 <body>
-  <h2>Local LLM on Kubernetes (Qwen3.5-8B)</h2>
-  <textarea id="prompt" placeholder="Tanya apa saja ke Qwen3.5 lokal..."></textarea>
-  <button id="btn" onclick="askAI()">Kirim Pertanyaan</button>
+  <h2>Autonomous SRE Co-Pilot (Qwen3-8B + K8s Tools)</h2>
+  <textarea id="prompt" placeholder="Contoh: Cek status pods di namespace dev-apps atau kenapa node-app-hpa degraded?"></textarea>
+  <div class="actions">
+    <button id="btn" onclick="askAI()">Kirim Pertanyaan</button>
+    <label><input type="checkbox" id="bypassCache"> Abaikan Cache (Data Live)</label>
+  </div>
   <div id="box" style="display:none;"></div>
 
   <script>
@@ -24,32 +32,51 @@
       const prompt = promptInput.value.trim();
       if (!prompt) return;
 
-      promptInput.value = '';
       const btn = document.getElementById('btn');
       const box = document.getElementById('box');
+      const bypassCache = document.getElementById('bypassCache').checked;
 
-      btn.disabled = true;
-      btn.innerText = 'Sedang mikir...';
-      box.style.display = 'block';
-      box.innerText = 'Menunggu jawaban Qwen3.5...';
-
-      // Clear textarea langsung setelah pertanyaan dikirim
       promptInput.value = '';
+      btn.disabled = true;
+      btn.innerText = 'Menganalisis...';
+      box.style.display = 'block';
+      box.innerText = 'Menghubungi Qwen3 lokal & memeriksa cluster...';
 
       try {
         const res = await fetch('/ask', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ prompt })
+          body: JSON.stringify({ prompt, bypass_cache: bypassCache })
         });
         const data = await res.json();
+
         if (data.error) {
           box.innerText = 'Error: ' + data.error;
         } else {
           box.innerText = data.answer;
           const meta = document.createElement('div');
           meta.className = 'meta';
-          meta.innerText = 'Waktu inference: ' + data.duration_seconds + ' detik';
+
+          const timeSpan = document.createElement('span');
+          timeSpan.innerText = `Waktu: ${data.duration_seconds}s`;
+          meta.appendChild(timeSpan);
+
+          if (data.cached) {
+            const cacheBadge = document.createElement('span');
+            cacheBadge.className = 'badge badge-cache';
+            cacheBadge.innerText = 'CACHE HIT';
+            meta.appendChild(cacheBadge);
+          }
+
+          if (data.tools_used && data.tools_used.length > 0) {
+            data.tools_used.forEach((tool) => {
+              const tBadge = document.createElement('span');
+              tBadge.className = 'badge badge-tool';
+              tBadge.innerText = `TOOL: ${tool}`;
+              meta.appendChild(tBadge);
+            });
+          }
+
           box.appendChild(meta);
         }
       } catch (e) {
@@ -61,7 +88,6 @@
       }
     }
 
-    // Opsional: bisa tekan Enter untuk langsung kirim (Shift+Enter untuk baris baru)
     document.getElementById('prompt').addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
