@@ -653,8 +653,6 @@ kubectl apply -f $ArgoIngressPath | Out-Null
 kubectl rollout restart deploy/argocd-server -n argocd | Out-Null
 kubectl rollout status deploy/argocd-server -n argocd --timeout=120s
 
-Write-Log "[OK] ArgoCD configured at http://$HostArgoCD (password from .env, namespace 'argocd')." -ForegroundColor Green
-
 # Daftarkan & trigger sync semua aplikasi ArgoCD dari application.yaml
 $AppManifest = Join-Path $ProjectRoot "k8s\argocd\application.yaml"
 if (Test-Path $AppManifest) {
