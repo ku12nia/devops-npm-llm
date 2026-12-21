@@ -12,7 +12,7 @@ deploymentName: node-app
 image:
   repository: ku12nia/nodejs
   pullPolicy: IfNotPresent
-  tag: "sre-copilotv1"
+  tag: "sre-copilot"
 
 # ==========================================
 # 3. Networking: Service (Internal Access)

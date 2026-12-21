@@ -560,7 +560,10 @@ kubectl scale statefulset thanos-storegateway -n monitoring --replicas=0
 
 docker build -t ku12nia/nodejs:sre-copilot ./src
 
-.\scripts\powershell\install-part.ps1 -WithMonitoring
+1..10 | ForEach-Object {
+    curl.exe -s http://node-app-dev.local/ > $null
+    Start-Sleep -Seconds 1
+}
 
 ```
 

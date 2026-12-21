@@ -7,7 +7,6 @@ import * as k8s from '@kubernetes/client-node';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
 app.use(express.json());
-app.use(express.static(path.join(__dirname, 'public')));
 
 // --- 1. Setup Prometheus Metrics ---
 const register = new client.Registry();
@@ -34,6 +33,7 @@ const aiToolCallsTotal = new client.Counter({
   registers: [register],
 });
 
+// Middleware logging & counter HARUS di atas express.static
 app.use((req, res, next) => {
   if (req.path === '/metrics') return next();
   const start = Date.now();
@@ -56,6 +56,8 @@ app.use((req, res, next) => {
   });
   next();
 });
+
+app.use(express.static(path.join(__dirname, 'public')));
 
 // --- 2. Lightweight In-Memory Cache (Pengganti Redis untuk Local Lab) ---
 const CACHE_TTL_MS = 5 * 60 * 1000; // 5 menit
