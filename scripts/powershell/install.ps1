@@ -101,7 +101,6 @@ if (Test-Path $envFilePath) {
 $KubeContext    = Get-RequiredEnv "KUBE_CONTEXT"
 $MonNs          = Get-RequiredEnv "NAMESPACE"
 $MinioNs        = if ($env:MINIO_NAMESPACE) { $env:MINIO_NAMESPACE } else { "devops" }
-$AiInfraNs      = "ai-infra"
 $AppNs          = "dev-apps"
 
 $HostJenkins    = if ($env:HOST_JENKINS) { $env:HOST_JENKINS } else { "jenkins.local" }
@@ -502,7 +501,7 @@ if (-not (Assert-KubeApiHealthy)) {
 }
 Write-Log "[OK] Connected to Kubernetes context: $KubeContext" -ForegroundColor Green
 
-foreach ($coreNs in @("ingress-nginx", "argocd", $MinioNs, $MonNs, $AiInfraNs, $AppNs)) {
+foreach ($coreNs in @("ingress-nginx", "argocd", $MinioNs, $MonNs, $AppNs)) {
     kubectl create namespace $coreNs --dry-run=client -o yaml | kubectl apply -f - | Out-Null
 }
 
@@ -673,14 +672,14 @@ kubectl create namespace $MonNs --dry-run=client -o yaml | kubectl apply -f - | 
 # Auto-load server config PostgreSQL ke PGAdmin (servers.json)
 $PgServersJsonPath = Join-Path $ProjectRoot "config\postgres17-connect.json"
 if (-not (Test-Path $PgServersJsonPath)) {
-    # Fallback: buat file jika belum ada di folder config\
     $PgServersJsonPath = Join-Path $ProjectRoot "postgres17-connect.json"
 }
 
 $PgServersArgs = @()
 if (Test-Path $PgServersJsonPath) {
+    $PgServersJsonHelmPath = $PgServersJsonPath -replace '\\', '/'
     Write-Log "Memuat config server PostgreSQL dari $PgServersJsonPath..." -ForegroundColor Cyan
-    $PgServersArgs = @("--set-file", "serverDefinitions.servers\.json=$PgServersJsonPath")
+    $PgServersArgs = @("--set-file", "serverDefinitions.servers\.json=$PgServersJsonHelmPath")
 } else {
     Write-Log "[WARN] postgres17-connect.json tidak ditemukan, PGAdmin dipasang tanpa preset server." -ForegroundColor Yellow
 }
@@ -909,9 +908,8 @@ if (-not $AiOnly) {
     Write-Log "[SKIP] Skipping SonarQube configuration (-AiOnly active)." -ForegroundColor Yellow
 }
 
-
 # ==============================================================================
-# PHASE 8: OBSERVABILITY STACK (Prometheus + Thanos + MinIO + Grafana)
+# PHASE 8: MINIO (S3 OBJECT STORAGE) DI NAMESPACE '$MinioNs'
 # ==============================================================================
 $MonReleaseMinio     = if ($env:RELEASE_MINIO) { $env:RELEASE_MINIO } else { "minio" }
 $MonMinioEndpoint    = if ($env:MINIO_ENDPOINT) { $env:MINIO_ENDPOINT } else { "$MonReleaseMinio.$MinioNs.svc.cluster.local:9000" }
@@ -920,45 +918,17 @@ $MonMinioCliImg      = if ($env:MINIO_CLI_IMAGE) { $env:MINIO_CLI_IMAGE } else {
 $MonMinioMemReq      = if ($env:MINIO_MEM_REQUEST) { $env:MINIO_MEM_REQUEST } else { "256Mi" }
 $MonMinioMemLim      = if ($env:MINIO_MEM_LIMIT) { $env:MINIO_MEM_LIMIT } else { "512Mi" }
 
-$MonReleaseProm      = if ($env:RELEASE_PROM) { $env:RELEASE_PROM } else { "kube-prom" }
-$PromReplicas        = if ($env:PROM_REPLICAS) { $env:PROM_REPLICAS } else { "1" }
-$PromRetention       = if ($env:PROM_RETENTION) { $env:PROM_RETENTION } else { "6h" }
-$PromCpuReq          = if ($env:PROM_CPU_REQUEST) { $env:PROM_CPU_REQUEST } else { "250m" }
-$PromMemReq          = if ($env:PROM_MEM_REQUEST) { $env:PROM_MEM_REQUEST } else { "512Mi" }
-$PromCpuLim          = if ($env:PROM_CPU_LIMIT) { $env:PROM_CPU_LIMIT } else { "500m" }
-$PromMemLim          = if ($env:PROM_MEM_LIMIT) { $env:PROM_MEM_LIMIT } else { "1Gi" }
+Write-Phase "PHASE 8: MINIO (S3 OBJECT STORAGE) (NAMESPACE: $MinioNs)"
 
-$MonReleaseThanos    = if ($env:RELEASE_THANOS) { $env:RELEASE_THANOS } else { "thanos" }
-$ThanosRegistry      = if ($env:THANOS_IMAGE_REGISTRY) { $env:THANOS_IMAGE_REGISTRY } else { "quay.io" }
-$ThanosRepo          = if ($env:THANOS_IMAGE_REPO) { $env:THANOS_IMAGE_REPO } else { "thanos/thanos" }
-$ThanosTag           = if ($env:THANOS_IMAGE_TAG) { $env:THANOS_IMAGE_TAG } else { "v0.37.2" }
-$ThanosStorePersist  = if ($env:THANOS_STORE_PERSISTENCE) { $env:THANOS_STORE_PERSISTENCE } else { "false" }
-$ThanosCompPersist   = if ($env:THANOS_COMPACTOR_PERSISTENCE) { $env:THANOS_COMPACTOR_PERSISTENCE } else { "false" }
-$ThanosQMemReq       = if ($env:THANOS_QUERY_MEM_REQUEST) { $env:THANOS_QUERY_MEM_REQUEST } else { "128Mi" }
-$ThanosQMemLim       = if ($env:THANOS_QUERY_MEM_LIMIT) { $env:THANOS_QUERY_MEM_LIMIT } else { "256Mi" }
-$ThanosSMemReq       = if ($env:THANOS_STORE_MEM_REQUEST) { $env:THANOS_STORE_MEM_REQUEST } else { "512Mi" }
-$ThanosSMemLim       = if ($env:THANOS_STORE_MEM_LIMIT) { $env:THANOS_STORE_MEM_LIMIT } else { "1Gi" }
-$ThanosCMemReq       = if ($env:THANOS_COMPACTOR_MEM_REQUEST) { $env:THANOS_COMPACTOR_MEM_REQUEST } else { "128Mi" }
-$ThanosCMemLim       = if ($env:THANOS_COMPACTOR_MEM_LIMIT) { $env:THANOS_COMPACTOR_MEM_LIMIT } else { "256Mi" }
+kubectl create namespace $MinioNs --dry-run=client -o yaml | kubectl apply -f - | Out-Null
 
-if ($WithMonitoring) {
-    Write-Phase "PHASE 8: OBSERVABILITY STACK (Prometheus + Thanos + MinIO + Grafana)"
+$MinioManifestsDir = Join-Path $ProjectRoot "k8s\minio"
+if (-not (Test-Path $MinioManifestsDir)) {
+    New-Item -ItemType Directory -Path $MinioManifestsDir -Force | Out-Null
+}
 
-    if (-not (Assert-KubeApiHealthy)) {
-        Write-Log "[ERROR] Kubernetes API server tidak merespons sebelum Phase 8." -ForegroundColor Red
-        exit 1
-    }
-
-    kubectl create namespace $MinioNs --dry-run=client -o yaml | kubectl apply -f - | Out-Null
-    kubectl create namespace $MonNs --dry-run=client -o yaml | kubectl apply -f - | Out-Null
-
-    $MonitoringManifestsDir = Join-Path $ProjectRoot "k8s\monitoring"
-    if (-not (Test-Path $MonitoringManifestsDir)) {
-        New-Item -ItemType Directory -Path $MonitoringManifestsDir -Force | Out-Null
-    }
-
-    $MinioManifestPath = Join-Path $MonitoringManifestsDir "minio-stack.yaml"
-    $MinioManifestContent = @"
+$MinioManifestPath = Join-Path $MinioManifestsDir "minio-stack.yaml"
+$MinioManifestContent = @"
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -988,6 +958,8 @@ spec:
               value: "$MonMinioUser"
             - name: MINIO_ROOT_PASSWORD
               value: "$MonMinioPass"
+            - name: MINIO_BROWSER_REDIRECT_URL
+              value: "http://$HostMinio"
           ports:
             - containerPort: 9000
               name: api
@@ -1047,7 +1019,82 @@ spec:
               until aws --endpoint-url http://$MonReleaseMinio`:9000 s3 ls; do sleep 2; done;
               aws --endpoint-url http://$MonReleaseMinio`:9000 s3 mb s3://$MonMinioBucket || true;
 "@
-    Set-Content -Path $MinioManifestPath -Value $MinioManifestContent -Encoding UTF8
+Set-Content -Path $MinioManifestPath -Value $MinioManifestContent -Encoding UTF8
+
+$MinioIngressPath = Join-Path $MinioManifestsDir "minio-ingress.yaml"
+$MinioIngressContent = @"
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: minio-ingress
+  namespace: $MinioNs
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-body-size: "0"
+    nginx.ingress.kubernetes.io/proxy-http-version: "1.1"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "600"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: $HostMinio
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: $MonReleaseMinio
+                port:
+                  number: 9001
+"@
+Set-Content -Path $MinioIngressPath -Value $MinioIngressContent -Encoding UTF8
+
+kubectl delete job minio-create-bucket -n $MinioNs --ignore-not-found | Out-Null
+kubectl apply -f $MinioManifestPath | Out-Null
+kubectl apply -f $MinioIngressPath | Out-Null
+
+kubectl wait --for=condition=ready pod -l app=$MonReleaseMinio -n $MinioNs --timeout=240s
+kubectl wait --for=condition=complete job/minio-create-bucket -n $MinioNs --timeout=240s
+Write-Log "[OK] MinIO (S3) ready at http://$HostMinio (NS: $MinioNs)." -ForegroundColor Green
+
+# ==============================================================================
+# PHASE 9: OBSERVABILITY STACK (Prometheus + Thanos + Grafana)
+# ==============================================================================
+$MonReleaseProm      = if ($env:RELEASE_PROM) { $env:RELEASE_PROM } else { "kube-prom" }
+$PromReplicas        = if ($env:PROM_REPLICAS) { $env:PROM_REPLICAS } else { "1" }
+$PromRetention       = if ($env:PROM_RETENTION) { $env:PROM_RETENTION } else { "6h" }
+$PromCpuReq          = if ($env:PROM_CPU_REQUEST) { $env:PROM_CPU_REQUEST } else { "250m" }
+$PromMemReq          = if ($env:PROM_MEM_REQUEST) { $env:PROM_MEM_REQUEST } else { "512Mi" }
+$PromCpuLim          = if ($env:PROM_CPU_LIMIT) { $env:PROM_CPU_LIMIT } else { "500m" }
+$PromMemLim          = if ($env:PROM_MEM_LIMIT) { $env:PROM_MEM_LIMIT } else { "1Gi" }
+
+$MonReleaseThanos    = if ($env:RELEASE_THANOS) { $env:RELEASE_THANOS } else { "thanos" }
+$ThanosRegistry      = if ($env:THANOS_IMAGE_REGISTRY) { $env:THANOS_IMAGE_REGISTRY } else { "quay.io" }
+$ThanosRepo          = if ($env:THANOS_IMAGE_REPO) { $env:THANOS_IMAGE_REPO } else { "thanos/thanos" }
+$ThanosTag           = if ($env:THANOS_IMAGE_TAG) { $env:THANOS_IMAGE_TAG } else { "v0.37.2" }
+$ThanosStorePersist  = if ($env:THANOS_STORE_PERSISTENCE) { $env:THANOS_STORE_PERSISTENCE } else { "false" }
+$ThanosCompPersist   = if ($env:THANOS_COMPACTOR_PERSISTENCE) { $env:THANOS_COMPACTOR_PERSISTENCE } else { "false" }
+$ThanosQMemReq       = if ($env:THANOS_QUERY_MEM_REQUEST) { $env:THANOS_QUERY_MEM_REQUEST } else { "128Mi" }
+$ThanosQMemLim       = if ($env:THANOS_QUERY_MEM_LIMIT) { $env:THANOS_QUERY_MEM_LIMIT } else { "256Mi" }
+$ThanosSMemReq       = if ($env:THANOS_STORE_MEM_REQUEST) { $env:THANOS_STORE_MEM_REQUEST } else { "512Mi" }
+$ThanosSMemLim       = if ($env:THANOS_STORE_MEM_LIMIT) { $env:THANOS_STORE_MEM_LIMIT } else { "1Gi" }
+$ThanosCMemReq       = if ($env:THANOS_COMPACTOR_MEM_REQUEST) { $env:THANOS_COMPACTOR_MEM_REQUEST } else { "128Mi" }
+$ThanosCMemLim       = if ($env:THANOS_COMPACTOR_MEM_LIMIT) { $env:THANOS_COMPACTOR_MEM_LIMIT } else { "256Mi" }
+
+if ($WithMonitoring) {
+    Write-Phase "PHASE 9: OBSERVABILITY STACK (Prometheus + Thanos + Grafana)"
+
+    if (-not (Assert-KubeApiHealthy)) {
+        Write-Log "[ERROR] Kubernetes API server tidak merespons sebelum Phase 9." -ForegroundColor Red
+        exit 1
+    }
+
+    kubectl create namespace $MonNs --dry-run=client -o yaml | kubectl apply -f - | Out-Null
+
+    $MonitoringManifestsDir = Join-Path $ProjectRoot "k8s\monitoring"
+    if (-not (Test-Path $MonitoringManifestsDir)) {
+        New-Item -ItemType Directory -Path $MonitoringManifestsDir -Force | Out-Null
+    }
 
     $ObjstoreSecretPath = Join-Path $MonitoringManifestsDir "thanos-objstore-secret.yaml"
     $ObjstoreSecretContent = @"
@@ -1192,39 +1239,9 @@ spec:
                   number: 80
 "@
     Set-Content -Path $IngressPath -Value $IngressContent -Encoding UTF8
+    Write-Log "[OK] Monitoring YAML manifests generated in $MonitoringManifestsDir." -ForegroundColor Green
 
-    $MinioIngressPath = Join-Path $MonitoringManifestsDir "minio-ingress.yaml"
-    $MinioIngressContent = @"
-apiVersion: networking.k8s.io/v1
-kind: Ingress
-metadata:
-  name: minio-ingress
-  namespace: $MinioNs
-  annotations:
-    nginx.ingress.kubernetes.io/proxy-body-size: "0"
-spec:
-  ingressClassName: nginx
-  rules:
-    - host: $HostMinio
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: $MonReleaseMinio
-                port:
-                  number: 9001
-"@
-    Set-Content -Path $MinioIngressPath -Value $MinioIngressContent -Encoding UTF8
-    Write-Log "[OK] Monitoring & MinIO YAML manifests generated in $MonitoringManifestsDir." -ForegroundColor Green
-
-    kubectl delete job minio-create-bucket -n $MinioNs --ignore-not-found | Out-Null
-    kubectl apply -f $MinioManifestPath | Out-Null
     kubectl apply -f $ObjstoreSecretPath | Out-Null
-
-    kubectl wait --for=condition=ready pod -l app=$MonReleaseMinio -n $MinioNs --timeout=240s
-    kubectl wait --for=condition=complete job/minio-create-bucket -n $MinioNs --timeout=240s
 
     helm repo add prometheus-community https://prometheus-community.github.io/helm-charts --force-update | Out-Null
     helm repo add bitnami https://charts.bitnami.com/bitnami --force-update | Out-Null
@@ -1235,11 +1252,41 @@ spec:
         exit 1
     }
 
+    # Auto-clean CRD monitoring.coreos.com yang tersangkut Terminating
+    $patchFile = "$env:TEMP\crd-finalizer-patch.json"
+    '{"metadata":{"finalizers":[]}}' | Set-Content -Path $patchFile -Encoding ascii
+
+    $crdNames = kubectl get crd -o name --request-timeout=10s 2>$null | Where-Object { $_ -match "monitoring\.coreos\.com" }
+    $cleanedAny = $false
+    foreach ($crd in $crdNames) {
+        $c = $crd -replace '^customresourcedefinition\.apiextensions\.k8s\.io/', ''
+        $delTs = kubectl get crd $c -o jsonpath="{.metadata.deletionTimestamp}" --request-timeout=10s 2>$null
+        if (-not [string]::IsNullOrWhiteSpace($delTs)) {
+            $cleanedAny = $true
+            Write-Log "[FIX] CRD '$c' tersangkut Terminating, melepas finalizer..." -ForegroundColor Yellow
+            $null = cmd /c "kubectl patch crd $c --patch-file `"$patchFile`" --type=merge --request-timeout=10s 2>nul"
+            $null = cmd /c "kubectl delete crd $c --force --grace-period=0 --wait=false --ignore-not-found=true --request-timeout=10s 2>nul"
+        }
+    }
+    Remove-Item $patchFile -ErrorAction SilentlyContinue
+
+    if ($cleanedAny) {
+        Write-Log "Menunggu CRD Terminating benar-benar hilang..." -ForegroundColor DarkGray
+        for ($w = 1; $w -le 15; $w++) {
+            $stillStuck = kubectl get crd -o name --request-timeout=5s 2>$null | Where-Object {
+                $name = $_ -replace '^customresourcedefinition\.apiextensions\.k8s\.io/', ''
+                $name -match "monitoring\.coreos\.com" -and (kubectl get crd $name -o jsonpath="{.metadata.deletionTimestamp}" --request-timeout=5s 2>$null)
+            }
+            if (-not $stillStuck) { break }
+            Start-Sleep -Seconds 1
+        }
+    }
+
     Write-Log "Deploying Kube-Prometheus Stack..." -ForegroundColor Cyan
     helm upgrade --install $MonReleaseProm prometheus-community/kube-prometheus-stack `
         --namespace $MonNs `
         -f $PromValuesPath `
-        --wait --timeout 15m
+        --wait --timeout 10m --skip-schema-validation
     if ($LASTEXITCODE -ne 0) {
         Write-Log "[ERROR] Deploy $MonReleaseProm gagal atau timeout. Periksa pod di namespace $MonNs." -ForegroundColor Red
         exit 1
@@ -1262,16 +1309,14 @@ spec:
 
     kubectl delete pod -l app.kubernetes.io/component=storegateway -n $MonNs --ignore-not-found | Out-Null
     kubectl apply -f $IngressPath | Out-Null
-    kubectl apply -f $MinioIngressPath | Out-Null
 
-    Write-Log "[OK] Observability & MinIO stack deployed (MinIO NS: $MinioNs)." -ForegroundColor Green
+    Write-Log "[OK] Observability stack deployed in namespace '$MonNs'." -ForegroundColor Green
 } else {
     Write-Log "[SKIP] Skipping Observability Stack (gunakan -WithMonitoring untuk mengaktifkan)." -ForegroundColor Yellow
 }
 
-
 # ==============================================================================
-# PHASE 9: WINDOWS HOSTS CONFIGURATION & FINAL SUMMARY
+# PHASE 10: WINDOWS HOSTS CONFIGURATION & FINAL SUMMARY
 # ==============================================================================
 Write-Phase "PHASE 9: WINDOWS HOSTS CONFIGURATION & ACCESS SUMMARY"
 
