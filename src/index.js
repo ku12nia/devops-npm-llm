@@ -36,12 +36,23 @@ const aiToolCallsTotal = new client.Counter({
 
 app.use((req, res, next) => {
   if (req.path === '/metrics') return next();
+  const start = Date.now();
   res.on('finish', () => {
+    const durationMs = Date.now() - start;
     httpRequestsTotal.inc({
       method: req.method,
       route: req.route ? req.route.path : req.path,
-      status_code: res.statusCode,
+      status_code: String(res.statusCode),
     });
+    console.log(
+      JSON.stringify({
+        timestamp: new Date().toISOString(),
+        method: req.method,
+        route: req.route ? req.route.path : req.path,
+        status_code: res.statusCode,
+        duration_ms: durationMs,
+      })
+    );
   });
   next();
 });
