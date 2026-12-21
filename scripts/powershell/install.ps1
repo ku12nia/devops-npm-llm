@@ -1,18 +1,16 @@
-﻿# ==============================================================================
-# MASTER DEVOPS LAB AUTOMATION SCRIPT (ENV-DRIVEN & ANTI-STUCK)
-# Stack 1 (CI/CD & GitOps): Jenkins, PostgreSQL, Nexus 3, SonarQube,
-#                          Ingress-Nginx, Metrics-Server, ArgoCD, PGAdmin, Vault
-# Stack 2 (Observability) : MinIO (S3 Backend), Kube-Prometheus, Thanos,
-#                          Grafana, Monitoring Ingress & Windows Hosts
-#
-# Usage:
-#   .\scripts\powershell\install.ps1                  -> Full idempotent setup
-#   .\scripts\powershell\install.ps1 -CleanVault      -> Force reset & re-init Vault
-#   .\scripts\powershell\install.ps1 -SkipMonitoring  -> Setup CI/CD & GitOps only
+# ==============================================================================
+# Stack 1 (Continuous Integration): Jenkins, Nexus 3, MinIO (S3 Backend), SonarQube, Vault.
+# Stack 2 (Observability) : Kube-Prometheus, Thanos, Grafana, Monitoring Ingress & Windows Hosts.
+# Stack 3 (Continuous Development / Deployment for Autonomous SRE Co-Pilot Architecture):
+#   - Host Docker : Ollama (qwen3:8b + RTX 4050)
+#   - K8s Core    : Ingress Nginx, kube-system (metrics-server), ArgoCD.
+#   - K8s DevOps  : MinIO (S3 Backend) + HashiCorp Vault di namespace 'devops'
+#   - K8s AI-Infra: PostgreSQL (pgvector), PgAdmin 4, Redis, Langfuse
+#   - K8s Apps    : Node.js (RAG + MCP SRE Agent Tools) di dev-apps
 # ==============================================================================
 param (
-    [switch]$CleanVault,
-    [switch]$SkipMonitoring
+    [switch]$AiOnly,
+    [switch]$WithMonitoring
 )
 
 $ErrorActionPreference = "Stop"
@@ -100,6 +98,12 @@ if (Test-Path $envFilePath) {
     exit 1
 }
 
+$KubeContext    = Get-RequiredEnv "KUBE_CONTEXT"
+$MonNs          = Get-RequiredEnv "NAMESPACE"
+$MinioNs        = if ($env:MINIO_NAMESPACE) { $env:MINIO_NAMESPACE } else { "devops" }
+$AiInfraNs      = "ai-infra"
+$AppNs          = "dev-apps"
+
 $HostJenkins    = if ($env:HOST_JENKINS) { $env:HOST_JENKINS } else { "jenkins.local" }
 $HostNexus      = if ($env:HOST_NEXUS) { $env:HOST_NEXUS } else { "nexus.local" }
 $HostSonarQube  = if ($env:HOST_SONARQUBE) { $env:HOST_SONARQUBE } else { "sonarqube.local" }
@@ -109,8 +113,6 @@ $HostAppDev     = if ($env:HOST_APP_DEV) { $env:HOST_APP_DEV } else { "node-app-
 $HostAppStaging = if ($env:HOST_APP_STAGING) { $env:HOST_APP_STAGING } else { "node-app-staging.local" }
 $HostAppProd    = if ($env:HOST_APP_PROD) { $env:HOST_APP_PROD } else { "node-app-prod.local" }
 
-$KubeContext    = Get-RequiredEnv "KUBE_CONTEXT"
-$MonNs          = Get-RequiredEnv "NAMESPACE"
 $HostArgoCD     = Get-RequiredEnv "HOST_ARGOCD"
 $HostThanos     = Get-RequiredEnv "HOST_THANOS"
 $HostGrafana    = Get-RequiredEnv "HOST_GRAFANA"
@@ -149,202 +151,225 @@ if (-not (Test-Path -Path $binFolderPath -PathType Container)) {
     New-Item -ItemType Directory -Path $binFolderPath -Force | Out-Null
 }
 
-$requiredBinaries = @(
-    "docker-24.0.9.tgz",
-    "buildx-v0.14.0.linux-amd64",
-    "kubectl",
-    "argocd-linux-amd64",
-    "sonar-scanner-cli-5.0.1.3006-linux.zip",
-    "terraform_1.9.0_linux_amd64.zip"
-)
+if (-not $AiOnly) {
+    $requiredBinaries = @(
+        "docker-24.0.9.tgz",
+        "buildx-v0.14.0.linux-amd64",
+        "kubectl",
+        "argocd-linux-amd64",
+        "sonar-scanner-cli-5.0.1.3006-linux.zip",
+        "terraform_1.9.0_linux_amd64.zip"
+    )
 
-$binaryUrls = @{
-    "docker-24.0.9.tgz"                        = "https://download.docker.com/linux/static/stable/x86_64/docker-24.0.9.tgz"
-    "buildx-v0.14.0.linux-amd64"               = "https://github.com/docker/buildx/releases/download/v0.14.0/buildx-v0.14.0.linux-amd64"
-    "kubectl"                                  = "https://dl.k8s.io/release/v1.30.0/bin/linux/amd64/kubectl"
-    "argocd-linux-amd64"                       = "https://github.com/argoproj/argo-cd/releases/download/v3.6.1/argocd-linux-amd64"
-    "sonar-scanner-cli-5.0.1.3006-linux.zip"   = "https://binaries.sonarsource.com/Distribution/sonar-scanner-cli/sonar-scanner-cli-5.0.1.3006-linux.zip"
-    "terraform_1.9.0_linux_amd64.zip"          = "https://releases.hashicorp.com/terraform/1.9.0/terraform_1.9.0_linux_amd64.zip"
-}
-
-$missingFiles = $requiredBinaries | Where-Object { -not (Test-Path (Join-Path $binFolderPath $_)) }
-if ($missingFiles.Count -gt 0) {
-    Write-Log "[WARN] Missing binaries in bin/. Checking local Nexus -> Downloads -> Internet..." -ForegroundColor Yellow
-    $nexusRawBase   = "http://127.0.0.1:8082/repository/raw-binaries"
-    $fallbackSource = Join-Path $env:USERPROFILE "Downloads"
-
-    foreach ($miss in $missingFiles) {
-        $destPath = Join-Path $binFolderPath $miss
-
-        $nexusCode = cmd /c "curl.exe -s -o nul -w %{http_code} ""$nexusRawBase/$miss"" 2>nul"
-        if ($nexusCode -and $nexusCode.Trim() -eq "200") {
-            Write-Log "Pulling $miss from local Nexus cache..." -ForegroundColor Cyan
-            curl.exe -fsSL "$nexusRawBase/$miss" -o "$destPath"
-            continue
-        }
-
-        $possibleSource = Join-Path $fallbackSource $miss
-        if (Test-Path $possibleSource) {
-            Write-Log "Auto-copying $miss from Downloads..." -ForegroundColor Cyan
-            Copy-Item -Path $possibleSource -Destination $destPath -Force
-            continue
-        }
-
-        if ($binaryUrls.ContainsKey($miss)) {
-            Write-Log "Downloading $miss from official release..." -ForegroundColor Cyan
-            curl.exe -fsSL "$($binaryUrls[$miss])" -o "$destPath"
-        }
+    $binaryUrls = @{
+        "docker-24.0.9.tgz"                        = "https://download.docker.com/linux/static/stable/x86_64/docker-24.0.9.tgz"
+        "buildx-v0.14.0.linux-amd64"               = "https://github.com/docker/buildx/releases/download/v0.14.0/buildx-v0.14.0.linux-amd64"
+        "kubectl"                                  = "https://dl.k8s.io/release/v1.30.0/bin/linux/amd64/kubectl"
+        "argocd-linux-amd64"                       = "https://github.com/argoproj/argo-cd/releases/download/v3.6.1/argocd-linux-amd64"
+        "sonar-scanner-cli-5.0.1.3006-linux.zip"   = "https://binaries.sonarsource.com/Distribution/sonar-scanner-cli/sonar-scanner-cli-5.0.1.3006-linux.zip"
+        "terraform_1.9.0_linux_amd64.zip"          = "https://releases.hashicorp.com/terraform/1.9.0/terraform_1.9.0_linux_amd64.zip"
     }
 
-    $stillMissing = $requiredBinaries | Where-Object { -not (Test-Path (Join-Path $binFolderPath $_)) }
-    if ($stillMissing.Count -gt 0) {
-        Write-Log "[ERROR] Required binaries still missing in '$binFolderPath': $($stillMissing -join ', ')" -ForegroundColor Red
-        exit 1
+    $missingFiles = $requiredBinaries | Where-Object { -not (Test-Path (Join-Path $binFolderPath $_)) }
+    if ($missingFiles.Count -gt 0) {
+        Write-Log "[WARN] Missing binaries in bin/. Checking local Nexus -> Downloads -> Internet..." -ForegroundColor Yellow
+        $nexusRawBase   = "http://127.0.0.1:8082/repository/raw-binaries"
+        $fallbackSource = Join-Path $env:USERPROFILE "Downloads"
+
+        foreach ($miss in $missingFiles) {
+            $destPath = Join-Path $binFolderPath $miss
+
+            $nexusCode = cmd /c "curl.exe -s -o nul -w %{http_code} ""$nexusRawBase/$miss"" 2>nul"
+            if ($nexusCode -and $nexusCode.Trim() -eq "200") {
+                Write-Log "Pulling $miss from local Nexus cache..." -ForegroundColor Cyan
+                curl.exe -fsSL "$nexusRawBase/$miss" -o "$destPath"
+                continue
+            }
+
+            $possibleSource = Join-Path $fallbackSource $miss
+            if (Test-Path $possibleSource) {
+                Write-Log "Auto-copying $miss from Downloads..." -ForegroundColor Cyan
+                Copy-Item -Path $possibleSource -Destination $destPath -Force
+                continue
+            }
+
+            if ($binaryUrls.ContainsKey($miss)) {
+                Write-Log "Downloading $miss from official release..." -ForegroundColor Cyan
+                curl.exe -fsSL "$($binaryUrls[$miss])" -o "$destPath"
+            }
+        }
+
+        $stillMissing = $requiredBinaries | Where-Object { -not (Test-Path (Join-Path $binFolderPath $_)) }
+        if ($stillMissing.Count -gt 0) {
+            Write-Log "[ERROR] Required binaries still missing in '$binFolderPath': $($stillMissing -join ', ')" -ForegroundColor Red
+            exit 1
+        }
     }
+    Write-Log "[OK] All required binaries are complete and verified." -ForegroundColor Green
+} else {
+    Write-Log "[SKIP] Skipping 3-Tier Binary Cache (-AiOnly active)." -ForegroundColor Yellow
 }
-Write-Log "[OK] All required binaries are complete and verified." -ForegroundColor Green
 
 
 # ==============================================================================
 # PHASE 1: DOCKER COMPOSE SERVICES (Jenkins, PostgreSQL, Nexus, SonarQube)
 # ==============================================================================
-Write-Phase "PHASE 1: DOCKER COMPOSE SERVICES"
+$jenkinsInitPass = "Skipped (-AiOnly active)"
+if (-not $AiOnly) {
+    Write-Phase "PHASE 1: DOCKER COMPOSE SERVICES"
 
-if (-not [string]::IsNullOrWhiteSpace($env:DOCKER_USER) -and -not [string]::IsNullOrWhiteSpace($env:DOCKER_PASS)) {
-    Write-Log "Logging in to Docker Hub as $($env:DOCKER_USER)..." -ForegroundColor Cyan
-    $env:DOCKER_PASS | docker login --username $env:DOCKER_USER --password-stdin | Out-Null
+    if (-not [string]::IsNullOrWhiteSpace($env:DOCKER_USER) -and -not [string]::IsNullOrWhiteSpace($env:DOCKER_PASS)) {
+        Write-Log "Logging in to Docker Hub as $($env:DOCKER_USER)..." -ForegroundColor Cyan
+        $env:DOCKER_PASS | docker login --username $env:DOCKER_USER --password-stdin | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            Write-Log "[ERROR] Docker login failed!" -ForegroundColor Red
+            exit 1
+        }
+        Write-Log "[OK] Docker login successful!" -ForegroundColor Green
+    }
+
+    $null = cmd /c "docker run --rm -v npm_jenkins_home:/var/jenkins_home alpine chown -R 1000:1000 /var/jenkins_home 2>nul"
+    $null = cmd /c "docker run --rm -v nexus_data:/nexus-data alpine chown -R 200:200 /nexus-data 2>nul"
+
+    docker compose -f config/docker-compose.yml --env-file $envFilePath build jenkins
+    docker compose -f config/docker-compose.yml --env-file $envFilePath up -d
+
+    Start-Sleep -Seconds 15
+
+    $jenkinsId = docker ps -q --filter "name=jenkins"
+    $jenkinsInitPass = ""
+    if ($jenkinsId) {
+        $rawPass = cmd /c "docker exec $jenkinsId sh -c ""if [ -f /var/jenkins_home/secrets/initialAdminPassword ]; then cat /var/jenkins_home/secrets/initialAdminPassword; fi"" 2>nul"
+        if ($rawPass) { $jenkinsInitPass = ($rawPass | Out-String).Trim() }
+    }
+    if ([string]::IsNullOrWhiteSpace($jenkinsInitPass)) {
+        $jenkinsInitPass = "Initialized via JCasC (User: $JenkinsUser / Pass: $JenkinsEnvPass)"
+    }
+} else {
+    Write-Log "[SKIP] Skipping Docker Compose CI/CD services (-AiOnly active)." -ForegroundColor Yellow
+}
+
+
+# ==============================================================================
+# PHASE 1.1: HOST OLLAMA (Docker Desktop) - SELALU JALAN
+# ==============================================================================
+Write-Phase "PHASE 1.1: HOST OLLAMA (Docker Desktop)"
+
+$ollamaRunning = docker ps --filter "name=ollama-llm" --format "{{.Names}}"
+if (-not $ollamaRunning) {
+    Write-Log "Menjalankan container ollama-llm dengan GPU..." -ForegroundColor Yellow
+    docker start ollama-llm 2>$null | Out-Null
     if ($LASTEXITCODE -ne 0) {
-        Write-Log "[ERROR] Docker login failed!" -ForegroundColor Red
+        docker run -d --gpus all --restart unless-stopped --name ollama-llm -p 11434:11434 -v ollama_models:/root/.ollama ollama/ollama:latest | Out-Null
+    }
+}
+Write-Log "[OK] Container ollama-llm siap di http://host.docker.internal:11434." -ForegroundColor Green
+
+
+# ==============================================================================
+# PHASE 2: NEXUS REPOSITORY, BINARY UPLOADS & INGRESS BRIDGE
+# ==============================================================================
+if (-not $AiOnly) {
+    Write-Phase "PHASE 2: NEXUS REPOSITORY & BINARY UPLOADS"
+
+    $ProgressPreference = 'SilentlyContinue'
+    $nexusUrl = "http://127.0.0.1:8082"
+    $repoName = "raw-binaries"
+
+    $nexusReady = $false
+    for ($i = 1; $i -le 30; $i++) {
+        try {
+            Invoke-RestMethod -Uri "$nexusUrl/service/rest/v1/status" -Method Get -TimeoutSec 5 -ErrorAction Stop | Out-Null
+            $nexusReady = $true
+            Write-Log "[OK] Nexus 3 is up and ready!" -ForegroundColor Green
+            break
+        } catch {
+            Start-Sleep -Seconds 5
+            Write-Log "Attempting to connect to Nexus ($i/30)..." -ForegroundColor DarkGray
+        }
+    }
+
+    if (-not $nexusReady) {
+        Write-Log "[ERROR] Nexus failed to respond in time." -ForegroundColor Red
         exit 1
     }
-    Write-Log "[OK] Docker login successful!" -ForegroundColor Green
-}
 
-$null = cmd /c "docker run --rm -v npm_jenkins_home:/var/jenkins_home alpine chown -R 1000:1000 /var/jenkins_home 2>nul"
-$null = cmd /c "docker run --rm -v nexus_data:/nexus-data alpine chown -R 200:200 /nexus-data 2>nul"
+    $base64AuthInfo = [Convert]::ToBase64String([System.Text.Encoding]::ASCII.GetBytes(("admin:{0}" -f $NexusPass)))
+    $headers = @{
+        Authorization  = ("Basic {0}" -f $base64AuthInfo)
+        "Content-Type" = "application/json"
+    }
 
-docker compose -f config/docker-compose.yml --env-file $envFilePath build jenkins
-docker compose -f config/docker-compose.yml --env-file $envFilePath up -d
-
-Start-Sleep -Seconds 15
-
-$jenkinsId = docker ps -q --filter "name=jenkins"
-$jenkinsInitPass = ""
-if ($jenkinsId) {
-    $rawPass = cmd /c "docker exec $jenkinsId sh -c ""if [ -f /var/jenkins_home/secrets/initialAdminPassword ]; then cat /var/jenkins_home/secrets/initialAdminPassword; fi"" 2>nul"
-    if ($rawPass) { $jenkinsInitPass = ($rawPass | Out-String).Trim() }
-}
-if ([string]::IsNullOrWhiteSpace($jenkinsInitPass)) {
-    $jenkinsInitPass = "Initialized via JCasC (User: $JenkinsUser / Pass: $JenkinsEnvPass)"
-}
-
-
-# ==============================================================================
-# PHASE 2: NEXUS REPOSITORY & BINARY UPLOADS
-# ==============================================================================
-Write-Phase "PHASE 2: NEXUS REPOSITORY & BINARY UPLOADS"
-
-$ProgressPreference = 'SilentlyContinue'
-$nexusUrl = "http://127.0.0.1:8082"
-$repoName = "raw-binaries"
-
-$nexusReady = $false
-for ($i = 1; $i -le 30; $i++) {
     try {
-        Invoke-RestMethod -Uri "$nexusUrl/service/rest/v1/status" -Method Get -TimeoutSec 5 -ErrorAction Stop | Out-Null
-        $nexusReady = $true
-        Write-Log "[OK] Nexus 3 is up and ready!" -ForegroundColor Green
-        break
+        Invoke-RestMethod -Uri "$nexusUrl/service/rest/v1/repositories" -Method Get -Headers $headers -ErrorAction Stop | Out-Null
     } catch {
-        Start-Sleep -Seconds 5
-        Write-Log "Attempting to connect to Nexus ($i/30)..." -ForegroundColor DarkGray
-    }
-}
-
-if (-not $nexusReady) {
-    Write-Log "[ERROR] Nexus failed to respond in time." -ForegroundColor Red
-    exit 1
-}
-
-$base64AuthInfo = [Convert]::ToBase64String([System.Text.Encoding]::ASCII.GetBytes(("admin:{0}" -f $NexusPass)))
-$headers = @{
-    Authorization  = ("Basic {0}" -f $base64AuthInfo)
-    "Content-Type" = "application/json"
-}
-
-try {
-    Invoke-RestMethod -Uri "$nexusUrl/service/rest/v1/repositories" -Method Get -Headers $headers -ErrorAction Stop | Out-Null
-} catch {
-    $nexusContainerId = docker ps -q --filter "name=nexus"
-    if ($nexusContainerId) {
-        $initNexusPass = cmd /c "docker exec $nexusContainerId cat /nexus-data/admin.password 2>nul"
-        if ($initNexusPass) {
-            $initNexusPass = ($initNexusPass | Out-String).Trim()
-            $initBase64 = [Convert]::ToBase64String([System.Text.Encoding]::ASCII.GetBytes(("admin:{0}" -f $initNexusPass)))
-            $initHeaders = @{ Authorization = ("Basic {0}" -f $initBase64); "Content-Type" = "text/plain" }
-            Invoke-RestMethod -Uri "$nexusUrl/service/rest/v1/security/users/admin/change-password" -Method Put -Headers $initHeaders -Body $NexusPass -ErrorAction Stop | Out-Null
-            $eulaBody = @{ accepted = $true } | ConvertTo-Json
-            Invoke-RestMethod -Uri "$nexusUrl/service/rest/v1/system/eula" -Method Post -Headers $headers -Body $eulaBody -ErrorAction SilentlyContinue | Out-Null
-            Start-Sleep -Seconds 2
+        $nexusContainerId = docker ps -q --filter "name=nexus"
+        if ($nexusContainerId) {
+            $initNexusPass = cmd /c "docker exec $nexusContainerId cat /nexus-data/admin.password 2>nul"
+            if ($initNexusPass) {
+                $initNexusPass = ($initNexusPass | Out-String).Trim()
+                $initBase64 = [Convert]::ToBase64String([System.Text.Encoding]::ASCII.GetBytes(("admin:{0}" -f $initNexusPass)))
+                $initHeaders = @{ Authorization = ("Basic {0}" -f $initBase64); "Content-Type" = "text/plain" }
+                Invoke-RestMethod -Uri "$nexusUrl/service/rest/v1/security/users/admin/change-password" -Method Put -Headers $initHeaders -Body $NexusPass -ErrorAction Stop | Out-Null
+                $eulaBody = @{ accepted = $true } | ConvertTo-Json
+                Invoke-RestMethod -Uri "$nexusUrl/service/rest/v1/system/eula" -Method Post -Headers $headers -Body $eulaBody -ErrorAction SilentlyContinue | Out-Null
+                Start-Sleep -Seconds 2
+            }
         }
     }
-}
 
-$repoPayload = @{
-    name    = $repoName
-    online  = $true
-    storage = @{
-        blobStoreName               = "default"
-        strictContentTypeValidation = $false
-        writePolicy                 = "ALLOW"
-    }
-    raw = @{ contentDisposition = "ATTACHMENT" }
-} | ConvertTo-Json -Depth 10
-
-try {
-    Invoke-RestMethod -Uri "$nexusUrl/service/rest/v1/repositories/raw/hosted" -Method Post -Headers $headers -Body $repoPayload -ErrorAction Stop | Out-Null
-    Write-Log "[OK] Repository '$repoName' created via API." -ForegroundColor Green
-} catch {
-    Write-Log "[OK] Repository '$repoName' already exists. Checking artifacts..." -ForegroundColor Green
-}
-
-if (Test-Path $binFolderPath) {
-    $files = Get-ChildItem -Path $binFolderPath -File
-    foreach ($file in $files) {
-        $uploadUrl  = "$nexusUrl/repository/$repoName/$($file.Name)"
-        $existsCode = cmd /c "curl.exe -s -o nul -w %{http_code} -u ""admin:$NexusPass"" ""$uploadUrl"" 2>nul"
-        if ($existsCode -and $existsCode.Trim() -eq "200") {
-            Write-Log "[SKIP] $($file.Name) already exists in Nexus." -ForegroundColor DarkGray
-            continue
+    $repoPayload = @{
+        name    = $repoName
+        online  = $true
+        storage = @{
+            blobStoreName               = "default"
+            strictContentTypeValidation = $false
+            writePolicy                 = "ALLOW"
         }
+        raw = @{ contentDisposition = "ATTACHMENT" }
+    } | ConvertTo-Json -Depth 10
 
-        Write-Log "Uploading $($file.Name) to Nexus..." -ForegroundColor Yellow
-        curl.exe --silent --show-error --fail -u "admin:$NexusPass" -T "$($file.FullName)" "$uploadUrl" 2>&1 | Out-Null
-        if ($LASTEXITCODE -eq 0) {
-            Write-Log "[OK] Uploaded $($file.Name)." -ForegroundColor Green
+    try {
+        Invoke-RestMethod -Uri "$nexusUrl/service/rest/v1/repositories/raw/hosted" -Method Post -Headers $headers -Body $repoPayload -ErrorAction Stop | Out-Null
+        Write-Log "[OK] Repository '$repoName' created via API." -ForegroundColor Green
+    } catch {
+        Write-Log "[OK] Repository '$repoName' already exists. Checking artifacts..." -ForegroundColor Green
+    }
+
+    if (Test-Path $binFolderPath) {
+        $files = Get-ChildItem -Path $binFolderPath -File
+        foreach ($file in $files) {
+            $uploadUrl  = "$nexusUrl/repository/$repoName/$($file.Name)"
+            $existsCode = cmd /c "curl.exe -s -o nul -w %{http_code} -u ""admin:$NexusPass"" ""$uploadUrl"" 2>nul"
+            if ($existsCode -and $existsCode.Trim() -eq "200") {
+                Write-Log "[SKIP] $($file.Name) already exists in Nexus." -ForegroundColor DarkGray
+                continue
+            }
+
+            Write-Log "Uploading $($file.Name) to Nexus..." -ForegroundColor Yellow
+            curl.exe --silent --show-error --fail -u "admin:$NexusPass" -T "$($file.FullName)" "$uploadUrl" 2>&1 | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+                Write-Log "[OK] Uploaded $($file.Name)." -ForegroundColor Green
+            }
         }
     }
-}
-$ProgressPreference = 'Continue'
+    $ProgressPreference = 'Continue'
 
+    # INGRESS BRIDGE UNTUK DOCKER COMPOSE SERVICES (Jenkins, Nexus, SonarQube)
+    Write-Log "Configuring Ingress routing for Docker Compose services (Jenkins, Nexus, SonarQube)..." -ForegroundColor Cyan
 
-# ==============================================================================
-# INGRESS BRIDGE UNTUK DOCKER COMPOSE SERVICES (Jenkins, Nexus, SonarQube)
-# ==============================================================================
-Write-Log "Configuring Ingress routing for Docker Compose services (Jenkins, Nexus, SonarQube)..." -ForegroundColor Cyan
+    $DockerHostIp = (Resolve-DnsName -Name "host.docker.internal" -Type A -ErrorAction SilentlyContinue | Select-Object -First 1).IPAddress
+    if ([string]::IsNullOrWhiteSpace($DockerHostIp)) {
+        $DockerHostIp = "192.168.65.254"
+    }
 
-$DockerHostIp = (Resolve-DnsName -Name "host.docker.internal" -Type A -ErrorAction SilentlyContinue | Select-Object -First 1).IPAddress
-if ([string]::IsNullOrWhiteSpace($DockerHostIp)) {
-    $DockerHostIp = "192.168.65.254"
-}
+    $ComposeIngressDir = Join-Path $ProjectRoot "k8s\compose-ingress"
+    if (-not (Test-Path $ComposeIngressDir)) {
+        New-Item -ItemType Directory -Path $ComposeIngressDir -Force | Out-Null
+    }
 
-$ComposeIngressDir = Join-Path $ProjectRoot "k8s\compose-ingress"
-if (-not (Test-Path $ComposeIngressDir)) {
-    New-Item -ItemType Directory -Path $ComposeIngressDir -Force | Out-Null
-}
-
-$ComposeBridgePath = Join-Path $ComposeIngressDir "docker-compose-ingress.yaml"
-$ComposeBridgeContent = @"
+    $ComposeBridgePath = Join-Path $ComposeIngressDir "docker-compose-ingress.yaml"
+    $ComposeBridgeContent = @"
 apiVersion: v1
 kind: Service
 metadata:
@@ -457,9 +482,12 @@ spec:
                 port:
                   number: 9002
 "@
-Set-Content -Path $ComposeBridgePath -Value $ComposeBridgeContent -Encoding UTF8
-kubectl apply -f $ComposeBridgePath | Out-Null
-Write-Log "[OK] Docker Compose Ingress applied ($HostJenkins, $HostNexus, $HostSonarQube -> $DockerHostIp)." -ForegroundColor Green
+    Set-Content -Path $ComposeBridgePath -Value $ComposeBridgeContent -Encoding UTF8
+    kubectl apply -f $ComposeBridgePath | Out-Null
+    Write-Log "[OK] Docker Compose Ingress applied ($HostJenkins, $HostNexus, $HostSonarQube -> $DockerHostIp)." -ForegroundColor Green
+} else {
+    Write-Log "[SKIP] Skipping Nexus & Compose Ingress Bridge (-AiOnly active)." -ForegroundColor Yellow
+}
 
 
 # ==============================================================================
@@ -474,7 +502,7 @@ if (-not (Assert-KubeApiHealthy)) {
 }
 Write-Log "[OK] Connected to Kubernetes context: $KubeContext" -ForegroundColor Green
 
-foreach ($coreNs in @("ingress-nginx", "argocd", $MonNs)) {
+foreach ($coreNs in @("ingress-nginx", "argocd", $MinioNs, $MonNs, $AiInfraNs, $AppNs)) {
     kubectl create namespace $coreNs --dry-run=client -o yaml | kubectl apply -f - | Out-Null
 }
 
@@ -482,7 +510,6 @@ helm repo add ingress-nginx https://kubernetes.github.io/ingress-nginx --force-u
 helm repo add argo https://argoproj.github.io/argo-helm --force-update | Out-Null
 helm repo update | Out-Null
 
-# Bersihkan webhook admission lama jika sempat tertinggal agar upgrade tidak gagal
 $null = cmd /c "kubectl delete validatingwebhookconfiguration ingress-nginx-admission --ignore-not-found=true 2>nul"
 
 helm upgrade --install ingress-nginx ingress-nginx/ingress-nginx `
@@ -492,7 +519,6 @@ helm upgrade --install ingress-nginx ingress-nginx/ingress-nginx `
     --wait --timeout 5m
 Write-Log "[OK] Ingress-Nginx Controller ready in namespace 'ingress-nginx'." -ForegroundColor Green
 
-# Install & Patch Metrics-Server (Wajib untuk HPA & kubectl top di Docker Desktop)
 Write-Log "Deploying & patching Metrics-Server for HPA and resource metrics..." -ForegroundColor Cyan
 kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml | Out-Null
 
@@ -507,12 +533,19 @@ if ($msArgs -notmatch "--kubelet-insecure-tls") {
     Write-Log "[OK] metrics-server already configured with --kubelet-insecure-tls." -ForegroundColor Green
 }
 
+# Re-apply Docker Compose Ingress setelah Ingress-Nginx Controller benar-benar ready
+$ComposeBridgePath = Join-Path $ProjectRoot "k8s\compose-ingress\docker-compose-ingress.yaml"
+if (Test-Path $ComposeBridgePath) {
+    kubectl apply -f $ComposeBridgePath | Out-Null
+    Write-Log "[OK] Docker Compose Ingress re-applied ($HostJenkins, $HostNexus, $HostSonarQube)." -ForegroundColor Green
+}
+
 kubectl rollout status deployment/metrics-server -n kube-system --timeout=120s | Out-Null
 Write-Log "[OK] Metrics-Server ready in namespace 'kube-system'." -ForegroundColor Green
 
 
 # ==============================================================================
-# PHASE 4: ARGO CD SETUP (HELM RINGAN, PASSWORD .ENV & INGRESS)
+# PHASE 4: ARGO CD SETUP + INGRESS
 # ==============================================================================
 Write-Phase "PHASE 4: ARGO CD SETUP, CRD FIX & INGRESS"
 
@@ -564,7 +597,6 @@ repoServer:
 "@
 Set-Content -Path $ArgoValuesPath -Value $ArgoValuesContent -Encoding UTF8
 
-# Jika sebelumnya terpasang via kubectl apply (bukan Helm), bersihkan deployment lama agar tidak konflik label Helm
 $isHelmArgo = cmd /c "helm status argocd -n argocd 2>nul"
 if ($LASTEXITCODE -ne 0) {
     $null = cmd /c "kubectl delete deploy,sts,svc,cm -l app.kubernetes.io/part-of=argocd -n argocd --ignore-not-found=true 2>nul"
@@ -589,12 +621,11 @@ kubectl patch secret argocd-secret -n argocd --type='merge' --patch-file $patchF
 Remove-Item $patchFile -ErrorAction SilentlyContinue
 $null = cmd /c "kubectl delete secret argocd-initial-admin-secret -n argocd --ignore-not-found=true 2>nul"
 
-$argocdCustomManifest = Join-Path $ArgoManifestsDir "argocd.yaml"
-if (Test-Path $argocdCustomManifest) {
-    kubectl apply -f $argocdCustomManifest | Out-Null
-} else {
-    $ArgoIngressPath = Join-Path $ArgoManifestsDir "argocd-ingress.yaml"
-    $ArgoIngressContent = @"
+# Pastikan Application self-managed 'argocd' tidak tertinggal (ArgoCD dikelola via Helm)
+$null = cmd /c "kubectl delete application argocd -n argocd --ignore-not-found=true 2>nul"
+
+$ArgoIngressPath = Join-Path $ArgoManifestsDir "argocd-ingress.yaml"
+$ArgoIngressContent = @"
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
@@ -616,33 +647,54 @@ spec:
                 port:
                   number: 80
 "@
-    Set-Content -Path $ArgoIngressPath -Value $ArgoIngressContent -Encoding UTF8
-    kubectl apply -f $ArgoIngressPath | Out-Null
-}
+Set-Content -Path $ArgoIngressPath -Value $ArgoIngressContent -Encoding UTF8
+kubectl apply -f $ArgoIngressPath | Out-Null
 
 kubectl rollout restart deploy/argocd-server -n argocd | Out-Null
 kubectl rollout status deploy/argocd-server -n argocd --timeout=120s
 
-Write-Log "[OK] ArgoCD configured at http://$HostArgoCD (password from .env, namespace 'argocd')." -ForegroundColor Green
-
+# Daftarkan & trigger sync semua aplikasi ArgoCD dari application.yaml
+$AppManifest = Join-Path $ProjectRoot "k8s\argocd\application.yaml"
+if (Test-Path $AppManifest) {
+    Write-Log "Mendaftarkan ArgoCD Applications dari $AppManifest..." -ForegroundColor Cyan
+    kubectl apply -f $AppManifest | Out-Null
+    Write-Log "[OK] ArgoCD Applications (node-app-dev, staging, prod) terdaftar (auto-sync aktif)." -ForegroundColor Green
+} else {
+    Write-Log "[WARN] Manifest tidak ditemukan di $AppManifest, melewati registrasi aplikasi." -ForegroundColor Yellow
+}
 
 # ==============================================================================
 # PHASE 5: PGADMIN SETUP IN MONITORING NAMESPACE ($MonNs)
 # ==============================================================================
 Write-Phase "PHASE 5: PGADMIN SETUP IN NAMESPACE '$MonNs'"
 
-# kubectl create namespace $MonNs --dry-run=client -o yaml | kubectl apply -f - | Out-Null
-# $null = cmd /c "helm uninstall pgadmin -n default --ignore-not-found=true 2>nul"
+kubectl create namespace $MonNs --dry-run=client -o yaml | kubectl apply -f - | Out-Null
 
-# helm repo add runix https://helm.runix.net --force-update | Out-Null
-# helm repo update | Out-Null
-# helm upgrade --install pgadmin runix/pgadmin4 -n $MonNs `
-#     --set env.email="$PgAdminEmail" `
-#     --set env.password="$PgAdminPass" `
-#     --set service.type=LoadBalancer `
-#     --set service.port=8081 `
-#     --wait --timeout 180s | Out-Null
-# Write-Log "[OK] PGAdmin deployed in namespace '$MonNs' (http://localhost:8081)." -ForegroundColor Green
+# Auto-load server config PostgreSQL ke PGAdmin (servers.json)
+$PgServersJsonPath = Join-Path $ProjectRoot "config\postgres17-connect.json"
+if (-not (Test-Path $PgServersJsonPath)) {
+    # Fallback: buat file jika belum ada di folder config\
+    $PgServersJsonPath = Join-Path $ProjectRoot "postgres17-connect.json"
+}
+
+$PgServersArgs = @()
+if (Test-Path $PgServersJsonPath) {
+    Write-Log "Memuat config server PostgreSQL dari $PgServersJsonPath..." -ForegroundColor Cyan
+    $PgServersArgs = @("--set-file", "serverDefinitions.servers\.json=$PgServersJsonPath")
+} else {
+    Write-Log "[WARN] postgres17-connect.json tidak ditemukan, PGAdmin dipasang tanpa preset server." -ForegroundColor Yellow
+}
+
+helm repo add runix https://helm.runix.net --force-update | Out-Null
+helm repo update | Out-Null
+helm upgrade --install pgadmin runix/pgadmin4 -n $MonNs `
+    --set env.email="$PgAdminEmail" `
+    --set env.password="$PgAdminPass" `
+    --set service.type=LoadBalancer `
+    --set service.port=8081 `
+    @PgServersArgs `
+    --wait --timeout 180s | Out-Null
+Write-Log "[OK] PGAdmin deployed in namespace '$MonNs' (http://localhost:8081)." -ForegroundColor Green
 
 $PgAdminIngressPath = Join-Path $ProjectRoot "k8s\pgadmin-ingress.yaml"
 $PgAdminIngressContent = @"
@@ -669,119 +721,107 @@ Set-Content -Path $PgAdminIngressPath -Value $PgAdminIngressContent -Encoding UT
 kubectl apply -f $PgAdminIngressPath | Out-Null
 Write-Log "[OK] PGAdmin Ingress configured at http://$HostPgAdmin." -ForegroundColor Green
 
-
 # ==============================================================================
-# PHASE 6: HASHICORP VAULT (Idempotent Deploy, Auto-Unseal & Secret Sync)
+# PHASE 6: HASHICORP VAULT IN '$MinioNs' (Idempotent Deploy, Auto-Unseal & Secret Sync)
 # ==============================================================================
-Write-Phase "PHASE 6: HASHICORP VAULT"
+$vaultRootToken = "Skipped (-AiOnly active)"
+if (-not $AiOnly) {
+    Write-Phase "PHASE 6: HASHICORP VAULT (NAMESPACE: $MinioNs)"
 
-$keyFile = Join-Path $ProjectRoot "vault-keys.json"
+    $keyFile = Join-Path $ProjectRoot "vault-keys.json"
 
-if ($CleanVault) {
-    $prevPref = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    $null = cmd /c "helm uninstall vault -n vault --no-hooks 2>nul"
-    $null = cmd /c "kubectl delete namespace vault --ignore-not-found=true --wait=true --timeout=120s 2>nul"
-    $null = cmd /c "kubectl delete mutatingwebhookconfiguration vault-agent-injector-cfg --ignore-not-found=true 2>nul"
-    $null = cmd /c "kubectl delete validatingwebhookconfiguration vault-agent-injector-cfg --ignore-not-found=true 2>nul"
-    $null = cmd /c "kubectl delete mutatingwebhookconfiguration,validatingwebhookconfiguration -l app.kubernetes.io/name=vault --ignore-not-found=true 2>nul"
-    $null = cmd /c "kubectl delete clusterrole,clusterrolebinding -l app.kubernetes.io/name=vault --ignore-not-found=true 2>nul"
-    $ErrorActionPreference = $prevPref
-    if (Test-Path $keyFile) { Remove-Item $keyFile -Force -ErrorAction SilentlyContinue }
-}
+    kubectl create namespace $MinioNs --dry-run=client -o yaml | kubectl apply -f - | Out-Null
+    helm repo add hashicorp https://helm.releases.hashicorp.com --force-update | Out-Null
+    helm repo update | Out-Null
 
-kubectl create namespace vault --dry-run=client -o yaml | kubectl apply -f - | Out-Null
-helm repo add hashicorp https://helm.releases.hashicorp.com --force-update | Out-Null
-helm repo update | Out-Null
+    helm upgrade --install vault hashicorp/vault -n $MinioNs `
+        --set "server.dev.enabled=false" `
+        --set "server.dataStorage.enabled=true" `
+        --set "server.dataStorage.size=1Gi" `
+        --set "injector.enabled=true" `
+        --set "ui.enabled=true" `
+        --set "ui.serviceType=LoadBalancer" `
+        --set "ui.externalPort=8200" | Out-Null
 
-helm upgrade --install vault hashicorp/vault -n vault `
-    --set "server.dev.enabled=false" `
-    --set "server.dataStorage.enabled=true" `
-    --set "server.dataStorage.size=1Gi" `
-    --set "injector.enabled=true" `
-    --set "ui.enabled=true" `
-    --set "ui.serviceType=LoadBalancer" `
-    --set "ui.externalPort=8200" | Out-Null
-
-$vaultPodReady = $false
-for ($i = 1; $i -le 60; $i++) {
-    $podPhase = cmd /c "kubectl get pod vault-0 -n vault -o jsonpath={.status.phase} 2>nul"
-    if ($podPhase -and $podPhase.Trim() -eq "Running") {
-        $vaultPodReady = $true
-        break
+    $vaultPodReady = $false
+    for ($i = 1; $i -le 60; $i++) {
+        $podPhase = cmd /c "kubectl get pod vault-0 -n $MinioNs -o jsonpath={.status.phase} 2>nul"
+        if ($podPhase -and $podPhase.Trim() -eq "Running") {
+            $vaultPodReady = $true
+            break
+        }
+        Start-Sleep -Seconds 3
     }
-    Start-Sleep -Seconds 3
-}
-if (-not $vaultPodReady) {
-    Write-Log "[ERROR] Vault pod 'vault-0' did not reach Running state." -ForegroundColor Red
-    exit 1
-}
+    if (-not $vaultPodReady) {
+        Write-Log "[ERROR] Vault pod 'vault-0' di namespace '$MinioNs' did not reach Running state." -ForegroundColor Red
+        exit 1
+    }
 
-Start-Sleep -Seconds 5
-$vaultStatusJson = cmd /c "kubectl exec -n vault vault-0 -- vault status -format=json 2>nul"
-$vaultStatus     = ($vaultStatusJson -join "`n") | ConvertFrom-Json
+    Start-Sleep -Seconds 5
+    $vaultStatusJson = cmd /c "kubectl exec -n $MinioNs vault-0 -- vault status -format=json 2>nul"
+    $vaultStatus     = ($vaultStatusJson -join "`n") | ConvertFrom-Json
 
-if (-not $vaultStatus.initialized) {
-    kubectl exec -n vault vault-0 -- vault operator init -key-shares=1 -key-threshold=1 -format=json | Out-File -FilePath $keyFile -Encoding utf8
-} elseif (-not (Test-Path $keyFile) -and (-not [string]::IsNullOrWhiteSpace($env:VAULT_BACKUP_JSON))) {
-    $env:VAULT_BACKUP_JSON | Out-File -FilePath $keyFile -Encoding utf8
-}
+    if (-not $vaultStatus.initialized) {
+        kubectl exec -n $MinioNs vault-0 -- vault operator init -key-shares=1 -key-threshold=1 -format=json | Out-File -FilePath $keyFile -Encoding utf8
+    } elseif (-not (Test-Path $keyFile) -and (-not [string]::IsNullOrWhiteSpace($env:VAULT_BACKUP_JSON))) {
+        $env:VAULT_BACKUP_JSON | Out-File -FilePath $keyFile -Encoding utf8
+    }
 
-$vaultKeys      = Get-Content $keyFile | ConvertFrom-Json
-$unsealKey      = $vaultKeys.unseal_keys_b64[0]
-$vaultRootToken = $vaultKeys.root_token
+    $vaultKeys      = Get-Content $keyFile | ConvertFrom-Json
+    $unsealKey      = $vaultKeys.unseal_keys_b64[0]
+    $vaultRootToken = $vaultKeys.root_token
 
-$vaultStatusJson = cmd /c "kubectl exec -n vault vault-0 -- vault status -format=json 2>nul"
-$vaultStatus     = ($vaultStatusJson -join "`n") | ConvertFrom-Json
-if ($vaultStatus.sealed) {
-    kubectl exec -n vault vault-0 -- vault operator unseal $unsealKey | Out-Null
-}
+    $vaultStatusJson = cmd /c "kubectl exec -n $MinioNs vault-0 -- vault status -format=json 2>nul"
+    $vaultStatus     = ($vaultStatusJson -join "`n") | ConvertFrom-Json
+    if ($vaultStatus.sealed) {
+        kubectl exec -n $MinioNs vault-0 -- vault operator unseal $unsealKey | Out-Null
+    }
 
-kubectl exec -n vault vault-0 -- vault login $vaultRootToken | Out-Null
-$secretsListJson = cmd /c "kubectl exec -n vault vault-0 -- vault secrets list -format=json 2>nul"
-$secretsList     = ($secretsListJson -join "`n") | ConvertFrom-Json
-if (-not $secretsList.'secret/') {
-    kubectl exec -n vault vault-0 -- vault secrets enable -path=secret -version=2 kv | Out-Null
-}
+    kubectl exec -n $MinioNs vault-0 -- vault login $vaultRootToken | Out-Null
+    $secretsListJson = cmd /c "kubectl exec -n $MinioNs vault-0 -- vault secrets list -format=json 2>nul"
+    $secretsList     = ($secretsListJson -join "`n") | ConvertFrom-Json
+    if (-not $secretsList.'secret/') {
+        kubectl exec -n $MinioNs vault-0 -- vault secrets enable -path=secret -version=2 kv | Out-Null
+    }
 
-$secretsMap = @{
-    "secret/database/postgres"      = @{ username = "postgres"; password = "$PgPass" }
-    "secret/pgadmin"                = @{ admin_email = "$PgAdminEmail"; admin_password = "$PgAdminPass" }
-    "secret/minio"                  = @{ root_user = "$MonMinioUser"; root_password = "$MonMinioPass" }
-    "secret/grafana"                = @{ admin_user = "admin"; admin_password = "$GrafanaPass"; url = "http://$HostGrafana" }
-    "secret/artemis"                = @{ admin_user = "$env:ARTEMIS_USER"; admin_password = "$env:ARTEMIS_PASSWORD" }
-    "secret/nexus"                  = @{ admin_user = "admin"; admin_password = "$NexusPass" }
-    "secret/argocd"                 = @{ admin_user = "admin"; admin_password = "$ArgoPass" }
-    "secret/jenkins/admin"          = @{ admin_user = "$JenkinsUser"; admin_password = "$JenkinsEnvPass" }
-    "secret/jenkins/github"         = @{ username = "$env:GITHUB_USER"; token = "$env:GITHUB_TOKEN" }
-    "secret/jenkins/dockerhub"      = @{ username = "$env:DOCKER_USER"; password = "$env:DOCKER_PASS" }
-    "secret/jenkins/telegram"       = @{ bot_token = "$env:TELEGRAM_BOT_TOKEN"; chat_id = "$env:TELEGRAM_CHAT_ID" }
-    "secret/jenkins/github-webhook" = @{ repo_url = "https://github.com/ku12nia/npm"; webhook_proxy_url = "$env:WEBHOOK_PROXY_URL" }
-}
-foreach ($path in $secretsMap.Keys) {
-    $pairs = $secretsMap[$path]
-    $kvArgs = @("kv", "put", $path)
-    $hasValues = $false
-    foreach ($k in $pairs.Keys) {
-        $val = $pairs[$k]
-        if (-not [string]::IsNullOrEmpty($val)) {
-            $kvArgs += "$k=$val"
-            $hasValues = $true
+    $secretsMap = @{
+        "secret/database/postgres"      = @{ username = "postgres"; password = "$PgPass" }
+        "secret/pgadmin"                = @{ admin_email = "$PgAdminEmail"; admin_password = "$PgAdminPass" }
+        "secret/minio"                  = @{ root_user = "$MonMinioUser"; root_password = "$MonMinioPass" }
+        "secret/grafana"                = @{ admin_user = "admin"; admin_password = "$GrafanaPass"; url = "http://$HostGrafana" }
+        "secret/artemis"                = @{ admin_user = "$env:ARTEMIS_USER"; admin_password = "$env:ARTEMIS_PASSWORD" }
+        "secret/nexus"                  = @{ admin_user = "admin"; admin_password = "$NexusPass" }
+        "secret/argocd"                 = @{ admin_user = "admin"; admin_password = "$ArgoPass" }
+        "secret/jenkins/admin"          = @{ admin_user = "$JenkinsUser"; admin_password = "$JenkinsEnvPass" }
+        "secret/jenkins/github"         = @{ username = "$env:GITHUB_USER"; token = "$env:GITHUB_TOKEN" }
+        "secret/jenkins/dockerhub"      = @{ username = "$env:DOCKER_USER"; password = "$env:DOCKER_PASS" }
+        "secret/jenkins/telegram"       = @{ bot_token = "$env:TELEGRAM_BOT_TOKEN"; chat_id = "$env:TELEGRAM_CHAT_ID" }
+        "secret/jenkins/github-webhook" = @{ repo_url = "https://github.com/ku12nia/npm"; webhook_proxy_url = "$env:WEBHOOK_PROXY_URL" }
+    }
+    foreach ($path in $secretsMap.Keys) {
+        $pairs = $secretsMap[$path]
+        $kvArgs = @("kv", "put", $path)
+        $hasValues = $false
+        foreach ($k in $pairs.Keys) {
+            $val = $pairs[$k]
+            if (-not [string]::IsNullOrEmpty($val)) {
+                $kvArgs += "$k=$val"
+                $hasValues = $true
+            }
+        }
+        if ($hasValues) {
+            kubectl exec -n $MinioNs vault-0 -- vault @kvArgs | Out-Null
         }
     }
-    if ($hasValues) {
-        kubectl exec -n vault vault-0 -- vault @kvArgs | Out-Null
-    }
-}
-Write-Log "[OK] Vault ready and credentials synced from .env." -ForegroundColor Green
+    Write-Log "[OK] Vault ready in '$MinioNs' and credentials synced from .env." -ForegroundColor Green
 
-$VaultIngressPath = Join-Path $ProjectRoot "k8s\vault-ingress.yaml"
-$VaultIngressContent = @"
+    $VaultIngressPath = Join-Path $ProjectRoot "k8s\vault-ingress.yaml"
+    $VaultIngressContent = @"
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
   name: vault-ingress
-  namespace: vault
+  namespace: $MinioNs
   annotations:
     nginx.ingress.kubernetes.io/backend-protocol: "HTTP"
 spec:
@@ -798,68 +838,75 @@ spec:
                 port:
                   number: 8200
 "@
-Set-Content -Path $VaultIngressPath -Value $VaultIngressContent -Encoding UTF8
-kubectl apply -f $VaultIngressPath | Out-Null
-Write-Log "[OK] Vault UI Ingress configured at http://$HostVault." -ForegroundColor Green
+    Set-Content -Path $VaultIngressPath -Value $VaultIngressContent -Encoding UTF8
+    kubectl apply -f $VaultIngressPath | Out-Null
+    Write-Log "[OK] Vault UI Ingress configured at http://$HostVault (NS: $MinioNs)." -ForegroundColor Green
+} else {
+    Write-Log "[SKIP] Skipping HashiCorp Vault (-AiOnly active)." -ForegroundColor Yellow
+}
 
 
 # ==============================================================================
 # PHASE 7: AUTOMATED SONARQUBE CONFIGURATION & TOKEN GENERATION
 # ==============================================================================
-Write-Phase "PHASE 7: AUTOMATED SONARQUBE CONFIGURATION"
+if (-not $AiOnly) {
+    Write-Phase "PHASE 7: AUTOMATED SONARQUBE CONFIGURATION"
 
-$sonarUrl = "http://localhost:9002"
-$username = "admin"
+    $sonarUrl = "http://localhost:9002"
+    $username = "admin"
 
-$isUp = $false
-for ($retryCount = 1; $retryCount -le 30; $retryCount++) {
-    try {
-        $response = Invoke-RestMethod -Uri "$sonarUrl/api/system/status" -Method Get -TimeoutSec 5
-        if ($response.status -eq "UP") {
-            $isUp = $true
-            break
+    $isUp = $false
+    for ($retryCount = 1; $retryCount -le 30; $retryCount++) {
+        try {
+            $response = Invoke-RestMethod -Uri "$sonarUrl/api/system/status" -Method Get -TimeoutSec 5
+            if ($response.status -eq "UP") {
+                $isUp = $true
+                break
+            }
+        } catch {
+            Start-Sleep -Seconds 5
         }
-    } catch {
-        Start-Sleep -Seconds 5
     }
-}
-if (-not $isUp) { Write-Log "[ERROR] SonarQube failed to respond in time." -ForegroundColor Red; exit 1 }
+    if (-not $isUp) { Write-Log "[ERROR] SonarQube failed to respond in time." -ForegroundColor Red; exit 1 }
 
-$authString     = "{0}:{1}" -f $username, $SonarPass
-$base64AuthInfo = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($authString))
-$headers        = @{ Authorization = "Basic $base64AuthInfo" }
-try {
-    Invoke-RestMethod -Uri "$sonarUrl/api/authentication/validate" -Method Get -Headers $headers -ErrorAction Stop | Out-Null
-} catch {
-    $defaultAuthString = "{0}:admin" -f $username
-    $defaultBase64     = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($defaultAuthString))
-    $defaultHeaders    = @{ Authorization = "Basic $defaultBase64" }
-    $body              = @{ login = "admin"; previousPassword = "admin"; password = $SonarPass }
-    Invoke-RestMethod -Uri "$sonarUrl/api/users/change_password" -Method Post -Headers $defaultHeaders -Body $body -ContentType "application/x-www-form-urlencoded" -ErrorAction Stop | Out-Null
-}
+    $authString     = "{0}:{1}" -f $username, $SonarPass
+    $base64AuthInfo = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($authString))
+    $headers        = @{ Authorization = "Basic $base64AuthInfo" }
+    try {
+        Invoke-RestMethod -Uri "$sonarUrl/api/authentication/validate" -Method Get -Headers $headers -ErrorAction Stop | Out-Null
+    } catch {
+        $defaultAuthString = "{0}:admin" -f $username
+        $defaultBase64     = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($defaultAuthString))
+        $defaultHeaders    = @{ Authorization = "Basic $defaultBase64" }
+        $body              = @{ login = "admin"; previousPassword = "admin"; password = $SonarPass }
+        Invoke-RestMethod -Uri "$sonarUrl/api/users/change_password" -Method Post -Headers $defaultHeaders -Body $body -ContentType "application/x-www-form-urlencoded" -ErrorAction Stop | Out-Null
+    }
 
-$projectKey  = "node-app-backend"
-$projectName = "Node JS Backend App"
-$encodedName = [uri]::EscapeDataString($projectName)
-try {
-    Invoke-RestMethod -Uri "$sonarUrl/api/projects/create?project=$projectKey&name=$encodedName" -Method Post -Headers $headers -ContentType "application/x-www-form-urlencoded" -ErrorAction Stop | Out-Null
-} catch {}
+    $projectKey  = "node-app-backend"
+    $projectName = "Node JS Backend App"
+    $encodedName = [uri]::EscapeDataString($projectName)
+    try {
+        Invoke-RestMethod -Uri "$sonarUrl/api/projects/create?project=$projectKey&name=$encodedName" -Method Post -Headers $headers -ContentType "application/x-www-form-urlencoded" -ErrorAction Stop | Out-Null
+    } catch {}
 
-$tokenName = "jenkins-token-fixed"
-try {
-    try { Invoke-RestMethod -Uri "$sonarUrl/api/user_tokens/revoke?name=$tokenName" -Method Post -Headers $headers -ErrorAction SilentlyContinue | Out-Null } catch {}
-    $tokenResponse = Invoke-RestMethod -Uri "$sonarUrl/api/user_tokens/generate?name=$tokenName" -Method Post -Headers $headers -ErrorAction Stop
-    $sonarToken    = $tokenResponse.token
+    $tokenName = "jenkins-token-fixed"
+    try {
+        try { Invoke-RestMethod -Uri "$sonarUrl/api/user_tokens/revoke?name=$tokenName" -Method Post -Headers $headers -ErrorAction SilentlyContinue | Out-Null } catch {}
+        $tokenResponse = Invoke-RestMethod -Uri "$sonarUrl/api/user_tokens/generate?name=$tokenName" -Method Post -Headers $headers -ErrorAction Stop
+        $sonarToken    = $tokenResponse.token
 
-    $envContent = Get-Content $envFilePath -Raw
-    if ($envContent -match "SONAR_TOKEN=") { $envContent = $envContent -replace "SONAR_TOKEN=.*", "SONAR_TOKEN=$sonarToken" }
-    else { $envContent = $envContent.TrimEnd() + "`nSONAR_TOKEN=$sonarToken" }
-    Set-Content -Path $envFilePath -Value $envContent -Encoding utf8
+        $envContent = Get-Content $envFilePath -Raw
+        if ($envContent -match "SONAR_TOKEN=") { $envContent = $envContent -replace "SONAR_TOKEN=.*", "SONAR_TOKEN=$sonarToken" }
+        else { $envContent = $envContent.TrimEnd() + "`nSONAR_TOKEN=$sonarToken" }
+        Set-Content -Path $envFilePath -Value $envContent -Encoding utf8
 
-    kubectl exec -n vault vault-0 -- vault kv put secret/sonarqube url="http://sonarqube:9000" password="$SonarPass" token="$sonarToken" | Out-Null
-    Write-Log "[OK] SonarQube configured & synced to Vault." -ForegroundColor Green
-} catch {
-    Write-Log "[ERROR] Failed to generate SonarQube token: $_" -ForegroundColor Red
+        kubectl exec -n $MinioNs vault-0 -- vault kv put secret/sonarqube url="http://sonarqube:9000" password="$SonarPass" token="$sonarToken" | Out-Null
+        Write-Log "[OK] SonarQube configured & synced to Vault ($MinioNs)." -ForegroundColor Green
+    } catch {
+        Write-Log "[ERROR] Failed to generate SonarQube token: $_" -ForegroundColor Red
+    }
+} else {
+    Write-Log "[SKIP] Skipping SonarQube configuration (-AiOnly active)." -ForegroundColor Yellow
 }
 
 
@@ -867,7 +914,7 @@ try {
 # PHASE 8: OBSERVABILITY STACK (Prometheus + Thanos + MinIO + Grafana)
 # ==============================================================================
 $MonReleaseMinio     = if ($env:RELEASE_MINIO) { $env:RELEASE_MINIO } else { "minio" }
-$MonMinioEndpoint    = if ($env:MINIO_ENDPOINT) { $env:MINIO_ENDPOINT } else { "$MonReleaseMinio.$MonNs.svc.cluster.local:9000" }
+$MonMinioEndpoint    = if ($env:MINIO_ENDPOINT) { $env:MINIO_ENDPOINT } else { "$MonReleaseMinio.$MinioNs.svc.cluster.local:9000" }
 $MonMinioImg         = if ($env:MINIO_IMAGE) { $env:MINIO_IMAGE } else { "pgsty/minio:latest" }
 $MonMinioCliImg      = if ($env:MINIO_CLI_IMAGE) { $env:MINIO_CLI_IMAGE } else { "amazon/aws-cli:latest" }
 $MonMinioMemReq      = if ($env:MINIO_MEM_REQUEST) { $env:MINIO_MEM_REQUEST } else { "256Mi" }
@@ -894,7 +941,7 @@ $ThanosSMemLim       = if ($env:THANOS_STORE_MEM_LIMIT) { $env:THANOS_STORE_MEM_
 $ThanosCMemReq       = if ($env:THANOS_COMPACTOR_MEM_REQUEST) { $env:THANOS_COMPACTOR_MEM_REQUEST } else { "128Mi" }
 $ThanosCMemLim       = if ($env:THANOS_COMPACTOR_MEM_LIMIT) { $env:THANOS_COMPACTOR_MEM_LIMIT } else { "256Mi" }
 
-if (-not $SkipMonitoring) {
+if ($WithMonitoring) {
     Write-Phase "PHASE 8: OBSERVABILITY STACK (Prometheus + Thanos + MinIO + Grafana)"
 
     if (-not (Assert-KubeApiHealthy)) {
@@ -902,6 +949,7 @@ if (-not $SkipMonitoring) {
         exit 1
     }
 
+    kubectl create namespace $MinioNs --dry-run=client -o yaml | kubectl apply -f - | Out-Null
     kubectl create namespace $MonNs --dry-run=client -o yaml | kubectl apply -f - | Out-Null
 
     $MonitoringManifestsDir = Join-Path $ProjectRoot "k8s\monitoring"
@@ -915,7 +963,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: $MonReleaseMinio
-  namespace: $MonNs
+  namespace: $MinioNs
 spec:
   selector:
     matchLabels:
@@ -961,7 +1009,7 @@ apiVersion: v1
 kind: Service
 metadata:
   name: $MonReleaseMinio
-  namespace: $MonNs
+  namespace: $MinioNs
 spec:
   selector:
     app: $MonReleaseMinio
@@ -977,7 +1025,7 @@ apiVersion: batch/v1
 kind: Job
 metadata:
   name: minio-create-bucket
-  namespace: $MonNs
+  namespace: $MinioNs
 spec:
   template:
     spec:
@@ -1142,6 +1190,21 @@ spec:
                 name: $MonReleaseProm-grafana
                 port:
                   number: 80
+"@
+    Set-Content -Path $IngressPath -Value $IngressContent -Encoding UTF8
+
+    $MinioIngressPath = Join-Path $MonitoringManifestsDir "minio-ingress.yaml"
+    $MinioIngressContent = @"
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: minio-ingress
+  namespace: $MinioNs
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-body-size: "0"
+spec:
+  ingressClassName: nginx
+  rules:
     - host: $HostMinio
       http:
         paths:
@@ -1153,15 +1216,15 @@ spec:
                 port:
                   number: 9001
 "@
-    Set-Content -Path $IngressPath -Value $IngressContent -Encoding UTF8
-    Write-Log "[OK] Monitoring YAML manifests generated in $MonitoringManifestsDir." -ForegroundColor Green
+    Set-Content -Path $MinioIngressPath -Value $MinioIngressContent -Encoding UTF8
+    Write-Log "[OK] Monitoring & MinIO YAML manifests generated in $MonitoringManifestsDir." -ForegroundColor Green
 
-    kubectl delete job minio-create-bucket -n $MonNs --ignore-not-found | Out-Null
+    kubectl delete job minio-create-bucket -n $MinioNs --ignore-not-found | Out-Null
     kubectl apply -f $MinioManifestPath | Out-Null
     kubectl apply -f $ObjstoreSecretPath | Out-Null
 
-    kubectl wait --for=condition=ready pod -l app=$MonReleaseMinio -n $MonNs --timeout=240s
-    kubectl wait --for=condition=complete job/minio-create-bucket -n $MonNs --timeout=240s
+    kubectl wait --for=condition=ready pod -l app=$MonReleaseMinio -n $MinioNs --timeout=240s
+    kubectl wait --for=condition=complete job/minio-create-bucket -n $MinioNs --timeout=240s
 
     helm repo add prometheus-community https://prometheus-community.github.io/helm-charts --force-update | Out-Null
     helm repo add bitnami https://charts.bitnami.com/bitnami --force-update | Out-Null
@@ -1199,10 +1262,11 @@ spec:
 
     kubectl delete pod -l app.kubernetes.io/component=storegateway -n $MonNs --ignore-not-found | Out-Null
     kubectl apply -f $IngressPath | Out-Null
+    kubectl apply -f $MinioIngressPath | Out-Null
 
-    Write-Log "[OK] Observability stack deployed (Grafana & MinIO credentials from .env)." -ForegroundColor Green
+    Write-Log "[OK] Observability & MinIO stack deployed (MinIO NS: $MinioNs)." -ForegroundColor Green
 } else {
-    Write-Log "[SKIP] Skipping Observability Stack (-SkipMonitoring flag active)." -ForegroundColor Yellow
+    Write-Log "[SKIP] Skipping Observability Stack (gunakan -WithMonitoring untuk mengaktifkan)." -ForegroundColor Yellow
 }
 
 
@@ -1212,8 +1276,11 @@ spec:
 Write-Phase "PHASE 9: WINDOWS HOSTS CONFIGURATION & ACCESS SUMMARY"
 
 $HostsFile    = "C:\Windows\System32\drivers\etc\hosts"
-$LocalDomains = @($HostArgoCD, $HostJenkins, $HostNexus, $HostSonarQube, $HostPgAdmin, $HostVault, $HostAppDev, $HostAppStaging, $HostAppProd)
-if (-not $SkipMonitoring) {
+$LocalDomains = @($HostArgoCD, $HostPgAdmin, $HostAppDev)
+if (-not $AiOnly) {
+    $LocalDomains += @($HostJenkins, $HostNexus, $HostSonarQube, $HostVault, $HostAppStaging, $HostAppProd)
+}
+if ($WithMonitoring) {
     $LocalDomains += @($HostThanos, $HostGrafana, $HostMinio)
 }
 
@@ -1234,21 +1301,25 @@ if ($MissingDomains.Count -gt 0) {
 }
 
 Write-Host "`n==================================================================" -ForegroundColor Green
-Write-Host " [OK] DONE! ALL DEVOPS & MONITORING COMPONENTS INSTALLED!" -ForegroundColor Green
+Write-Host " [OK] DONE! ALL SELECTED COMPONENTS INSTALLED!" -ForegroundColor Green
 Write-Host "==================================================================" -ForegroundColor Green
-Write-Log " - Jenkins         : http://$HostJenkins (atau http://localhost:8080)"
-Write-Log "   Credentials     : $jenkinsInitPass" -ForegroundColor Green
+Write-Log " - Ollama (Host)   : http://host.docker.internal:11434 (Container: ollama-llm)"
 Write-Log " - Argo CD         : http://$HostArgoCD (User: admin, Pass: $ArgoPass | NS: argocd)" -ForegroundColor Green
-Write-Log " - Nexus 3         : http://$HostNexus (User: admin, Pass: $NexusPass)" -ForegroundColor Green
-Write-Log " - SonarQube       : http://$HostSonarQube (User: admin, Pass: $SonarPass)" -ForegroundColor Green
 Write-Log " - PGAdmin         : http://$HostPgAdmin (User: $PgAdminEmail, Pass: $PgAdminPass | NS: $MonNs)"
-Write-Log " - HashiCorp Vault : http://$HostVault (Token: $vaultRootToken | NS: vault)" -ForegroundColor Green
-Write-Log " - PostgreSQL      : localhost:5432 (User: postgres, Pass: $PgPass)"
-Write-Log " - App (Dev/Stg/Pr): http://$HostAppDev | http://$HostAppStaging | http://$HostAppProd"
-if (-not $SkipMonitoring) {
+Write-Log " - App (Dev)       : http://$HostAppDev"
+if (-not $AiOnly) {
+    Write-Log " - Jenkins         : http://$HostJenkins (atau http://localhost:8080)"
+    Write-Log "   Credentials     : $jenkinsInitPass" -ForegroundColor Green
+    Write-Log " - Nexus 3         : http://$HostNexus (User: admin, Pass: $NexusPass)" -ForegroundColor Green
+    Write-Log " - SonarQube       : http://$HostSonarQube (User: admin, Pass: $SonarPass)" -ForegroundColor Green
+    Write-Log " - HashiCorp Vault : http://$HostVault (Token: $vaultRootToken | NS: $MinioNs)" -ForegroundColor Green
+    Write-Log " - PostgreSQL      : localhost:5432 (User: postgres, Pass: $PgPass)"
+    Write-Log " - App (Stg/Prod)  : http://$HostAppStaging | http://$HostAppProd"
+}
+if ($WithMonitoring) {
     Write-Log " - Thanos Query UI : http://$HostThanos" -ForegroundColor Cyan
     Write-Log " - Grafana UI      : http://$HostGrafana (User: admin | Pass: $GrafanaPass)" -ForegroundColor Cyan
-    Write-Log " - MinIO (Thanos)  : http://$HostMinio (User: $MonMinioUser | Pass: $MonMinioPass)" -ForegroundColor Cyan
+    Write-Log " - MinIO (S3)      : http://$HostMinio (User: $MonMinioUser | Pass: $MonMinioPass | NS: $MinioNs)" -ForegroundColor Cyan
     Write-Log " - Grafana Prom DS : http://$MonReleaseThanos-query.$MonNs.svc.cluster.local:9090" -ForegroundColor DarkCyan
 }
 Write-Host "==================================================================" -ForegroundColor Green

@@ -315,6 +315,12 @@ if ($K8sAvailable) {
     } else {
         Write-Log "[SKIP] Namespace 'argocd' sudah tidak ada." -ForegroundColor Yellow
     }
+
+    # Pastikan namespace aplikasi selalu dibersihkan meski argocd sudah tidak ada
+    foreach ($sampleNs in @("dev-apps", "staging-apps", "prod-apps", "sample-app", "npm-app", "demo-apps")) {
+        Remove-NamespaceForce -NsName $sampleNs
+    }
+
     Write-Log "[INFO] Membersihkan sisa CRD argoproj.io..." -ForegroundColor Cyan
     Remove-CrdForce -Pattern "argoproj\.io"
     Write-Log "[OK] Argo CD cleanup completed." -ForegroundColor Green
