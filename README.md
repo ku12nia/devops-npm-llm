@@ -544,7 +544,7 @@ kubectl patch application node-app-dev -n argocd --type merge -p "{\"metadata\":
 kubectl get application node-app-dev -n argocd -o jsonpath="{range .status.resources[*]}{.kind}{'\t'}{.name}{'\t'}{.health.status}{'\t'}{.health.message}{'\n'}{end}"
 kubectl get hpa,pods -n dev-apps
 
-Catetan
+# 5. Catetan
 kubectl scale deploy node-app -n staging-apps --replicas=0
 kubectl scale deploy node-app -n prod-apps --replicas=0
 
@@ -560,12 +560,55 @@ kubectl scale statefulset thanos-storegateway -n monitoring --replicas=0
 
 docker build -t ku12nia/nodejs:sre-copilot ./src
 
+docker rm -f ollama-llm
+docker run -d `
+  --gpus "device=0" `
+  --restart unless-stopped `
+  --name ollama-llm `
+  -p 11434:11434 `
+  -v ollama_models:/root/.ollama `
+  -e NVIDIA_VISIBLE_DEVICES=all `
+  -e NVIDIA_DRIVER_CAPABILITIES=compute,utility `
+  -e OLLAMA_FLASH_ATTENTION=1 `
+  -e OLLAMA_KV_CACHE_TYPE=q8_0 `
+  -e OLLAMA_MAX_LOADED_MODELS=1 `
+  -e OLLAMA_NUM_PARALLEL=1 `
+  ollama/ollama:latest
+
 --hit--
 
 1..10 | ForEach-Object {
     curl.exe -s http://node-app-dev.local/ > $null
     Start-Sleep -Seconds 1
 }
+
+k8s/
+├── argocd/
+│   ├── application.yaml        # (yang sudah ada)
+│   └── argocd-values.yaml      # statis 100%, tidak perlu placeholder
+├── ingress/
+│   └── nginx-ingress.yaml      # semua Ingress + bridge Docker Compose
+├── minio/
+│   └── minio-stack.yaml        # template Deployment, Service, Job MinIO
+└── monitoring/
+    ├── prom-values.yaml        # template Helm values Prometheus
+    ├── thanos-objstore-secret.yaml
+    └── thanos-values.yaml      # template Helm values Thanos
+
+
+### 3. Checklist file yang aman dihapus setelah digabung
+Setelah semua Ingress dipindah ke `k8s/ingress/nginx-ingress.yaml` (atau di-handle `install.ps1`), kamu bisa menghapus file-file yang berserakan ini[cite: 4]:
+* `k8s/monitoring/minio-ingress.yaml`[cite: 4]
+* `k8s/monitoring/minio-stack.yaml`[cite: 4]
+* `k8s/argocd/argocd-ingress.yaml`[cite: 4]
+* `k8s/minio/minio-ingress.yaml`[cite: 4]
+* `k8s/monitoring/monitoring-ingress.yaml`[cite: 4]
+* `k8s/pgadmin-ingress.yaml`[cite: 4]
+* `k8s/vault-ingress.yaml`[cite: 4]
+
+**Jangan lupa:** di `install.ps1`, ubah path yang tadinya mengarah ke `k8s\compose-ingress\docker-compose-ingress.yaml` menjadi `k8s\ingress\nginx-ingress.yaml` supaya tidak error file not found[cite: 3].
+
+*Verifikasi:* Setelah merapikan file, jalankan `kubectl apply -f k8s/ingress/nginx-ingress.yaml` lalu `kubectl get ingress -A`. Semua domain (`argocd.local`, `minio.local`, `pgadmin.local`, dll.) harus tetap muncul dengan kolom `ADDRESS` terisi.
 
 ```
 

@@ -15,6 +15,7 @@ param (
 
 $ErrorActionPreference = "Stop"
 
+# --- HELPER FUNCTIONS ---
 function Write-Phase {
     param([string]$Message)
     Write-Host "`n==================================================================" -ForegroundColor Cyan
@@ -36,7 +37,7 @@ function Get-RequiredEnv {
     param([Parameter(Mandatory=$true)][string]$Key)
     $val = [Environment]::GetEnvironmentVariable($Key, "Process")
     if ([string]::IsNullOrWhiteSpace($val)) {
-        Write-Log "[ERROR] Variabel wajib '$Key' tidak ditemukan atau kosong di file .env!" -ForegroundColor Red
+        Write-Log "[ERROR] The required variable '$Key' is missing or empty in the .env file!" -ForegroundColor Red
         exit 1
     }
     return $val
@@ -55,13 +56,105 @@ function Assert-KubeApiHealthy {
     return $false
 }
 
+function Render-YamlTemplate {
+    param (
+        [Parameter(Mandatory=$true)][string]$TemplatePath,
+        [hashtable]$Tokens = @{},
+        [string]$OutFile = ""
+    )
+    if (-not (Test-Path $TemplatePath)) {
+        Write-Log "[ERROR] Template tidak ditemukan: $TemplatePath" -ForegroundColor Red
+        exit 1
+    }
+    $content = Get-Content $TemplatePath -Raw
+    foreach ($key in $Tokens.Keys) {
+        $content = $content.Replace($key, [string]$Tokens[$key])
+    }
+    if ($OutFile) {
+        Set-Content -Path $OutFile -Value $content -Encoding UTF8
+    } else {
+        return $content
+    }
+}
+
+function Apply-SimpleIngress {
+    param (
+        [Parameter(Mandatory=$true)][string]$Name,
+        [Parameter(Mandatory=$true)][string]$Namespace,
+        [Parameter(Mandatory=$true)][string]$HostName,
+        [Parameter(Mandatory=$true)][string]$ServiceName,
+        [Parameter(Mandatory=$true)][int]$Port,
+        [string[]]$Annotations = @()
+    )
+    $annoBlock = ""
+    if ($Annotations.Count -gt 0) {
+        $lines = $Annotations | ForEach-Object { "    $_" }
+        $annoBlock = "  annotations:`n" + ($lines -join "`n") + "`n"
+    }
+    $ingressYaml = @"
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: $Name
+  namespace: $Namespace
+$annoBlock
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: $HostName
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: $ServiceName
+                port:
+                  number: $Port
+"@
+    $ingressYaml | kubectl apply -f - | Out-Null
+}
+
+function Clear-StuckMonitoringCrds {
+    $crdNames = kubectl get crd -o name --request-timeout=10s 2>$null | Where-Object { $_ -match "monitoring\.coreos\.com" }
+    if (-not $crdNames) { return }
+
+    $patchFile = "$env:TEMP\crd-finalizer-patch.json"
+    '{"metadata":{"finalizers":[]}}' | Set-Content -Path $patchFile -Encoding ascii
+
+    $cleanedAny = $false
+    foreach ($crd in $crdNames) {
+        $c = $crd -replace '^customresourcedefinition\.apiextensions\.k8s\.io/', ''
+        $delTs = kubectl get crd $c -o jsonpath="{.metadata.deletionTimestamp}" --request-timeout=10s 2>$null
+        if (-not [string]::IsNullOrWhiteSpace($delTs)) {
+            $cleanedAny = $true
+            Write-Log "[FIX] CRD '$c' stuck in 'Terminating' state, removing finalizer..." -ForegroundColor Yellow
+            $null = cmd /c "kubectl patch crd $c --patch-file `"$patchFile`" --type=merge --request-timeout=10s 2>nul"
+            $null = cmd /c "kubectl delete crd $c --force --grace-period=0 --wait=false --ignore-not-found=true --request-timeout=10s 2>nul"
+        }
+    }
+    Remove-Item $patchFile -ErrorAction SilentlyContinue
+
+    if ($cleanedAny) {
+        Write-Log "Waiting for the CRD Terminating state to completely disappear." -ForegroundColor DarkGray
+        for ($w = 1; $w -le 15; $w++) {
+            $stillStuck = kubectl get crd -o name --request-timeout=5s 2>$null | Where-Object {
+                $name = $_ -replace '^customresourcedefinition\.apiextensions\.k8s\.io/', ''
+                $name -match "monitoring\.coreos\.com" -and (kubectl get crd $name -o jsonpath="{.metadata.deletionTimestamp}" --request-timeout=5s 2>$null)
+            }
+            if (-not $stillStuck) { break }
+            Start-Sleep -Seconds 1
+        }
+    }
+}
+
 $ProjectRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 Set-Location $ProjectRoot
 
 # ==============================================================================
-# PHASE 0: ENVIRONMENT (.env), CLI VALIDATION & 3-TIER BINARY CACHE
+# PHASE 0 : ENVIRONMENT (.env), CLI VALIDATION & 3-TIER BINARY CACHE
 # ==============================================================================
-Write-Phase "PHASE 0: ENVIRONMENT, CLI VALIDATION & 3-TIER BINARY CACHE"
+Write-Phase "PHASE 0 : ENVIRONMENT, CLI VALIDATION & 3-TIER BINARY CACHE"
 
 $envFilePath = Join-Path $ProjectRoot ".env"
 if (Test-Path $envFilePath) {
@@ -130,25 +223,22 @@ $MonMinioPass   = Get-RequiredEnv "MINIO_ROOT_PASSWORD"
 $MonMinioBucket = Get-RequiredEnv "MINIO_BUCKET"
 $GrafanaPass    = Get-RequiredEnv "GRAFANA_PASSWORD"
 
-$RequiredTools = @("docker", "kubectl", "helm")
-foreach ($tool in $RequiredTools) {
+foreach ($tool in @("docker", "kubectl", "helm")) {
     if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
-        Write-Log "[ERROR] Tool '$tool' tidak ditemukan di PATH." -ForegroundColor Red
+        Write-Log "[ERROR] Tool '$tool' not found in PATH." -ForegroundColor Red
         exit 1
     }
 }
 
 docker info > $null 2>&1
 if ($LASTEXITCODE -ne 0) {
-    Write-Log "[ERROR] Docker Desktop belum berjalan." -ForegroundColor Red
+    Write-Log "[ERROR] Docker Desktop is not running." -ForegroundColor Red
     exit 1
 }
-Write-Log "[OK] Docker Engine dan CLI siap." -ForegroundColor Green
+Write-Log "[OK] Docker Engine and CLI are ready." -ForegroundColor Green
 
 $binFolderPath = Join-Path $ProjectRoot "bin"
-if (-not (Test-Path -Path $binFolderPath -PathType Container)) {
-    New-Item -ItemType Directory -Path $binFolderPath -Force | Out-Null
-}
+New-Item -ItemType Directory -Path $binFolderPath -Force | Out-Null
 
 if (-not $AiOnly) {
     $requiredBinaries = @(
@@ -211,11 +301,11 @@ if (-not $AiOnly) {
 
 
 # ==============================================================================
-# PHASE 1: DOCKER COMPOSE SERVICES (Jenkins, PostgreSQL, Nexus, SonarQube)
+# PHASE 1 : DOCKER COMPOSE SERVICES (Jenkins, PostgreSQL, Nexus, SonarQube)
 # ==============================================================================
 $jenkinsInitPass = "Skipped (-AiOnly active)"
 if (-not $AiOnly) {
-    Write-Phase "PHASE 1: DOCKER COMPOSE SERVICES"
+    Write-Phase "PHASE 1 : DOCKER COMPOSE SERVICES"
 
     if (-not [string]::IsNullOrWhiteSpace($env:DOCKER_USER) -and -not [string]::IsNullOrWhiteSpace($env:DOCKER_PASS)) {
         Write-Log "Logging in to Docker Hub as $($env:DOCKER_USER)..." -ForegroundColor Cyan
@@ -250,26 +340,105 @@ if (-not $AiOnly) {
 
 
 # ==============================================================================
-# PHASE 1.1: HOST OLLAMA (Docker Desktop) - SELALU JALAN
+# PHASE 2 : HOST OLLAMA (Docker Desktop - Auto-Detect GPU / VRAM / CPU Fallback)
 # ==============================================================================
-Write-Phase "PHASE 1.1: HOST OLLAMA (Docker Desktop)"
+Write-Phase "PHASE 2 : HOST OLLAMA (Docker Desktop)"
 
-$ollamaRunning = docker ps --filter "name=ollama-llm" --format "{{.Names}}"
-if (-not $ollamaRunning) {
-    Write-Log "Menjalankan container ollama-llm dengan GPU..." -ForegroundColor Yellow
-    docker start ollama-llm 2>$null | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        docker run -d --gpus all --restart unless-stopped --name ollama-llm -p 11434:11434 -v ollama_models:/root/.ollama ollama/ollama:latest | Out-Null
+$gpuMode   = "cpu"
+$gpuName   = "None"
+$gpuVramMb = 0
+
+if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
+    $smiOut = nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits 2>$null | Select-Object -First 1
+    if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($smiOut)) {
+        $parts = $smiOut -split ","
+        $gpuName   = $parts[0].Trim()
+        $gpuVramMb = [int]($parts[1].Trim())
+        $gpuMode   = if ($gpuVramMb -le 6500) { "gpu-low-vram" } else { "gpu-high-vram" }
     }
 }
-Write-Log "[OK] Container ollama-llm siap di http://host.docker.internal:11434." -ForegroundColor Green
+
+Write-Log "Hardware profile detected: $gpuMode (GPU: $gpuName | VRAM: ${gpuVramMb}MB)" -ForegroundColor Cyan
+
+$ollamaArgs = @(
+    "-d",
+    "--restart", "unless-stopped",
+    "--name", "ollama-llm",
+    "-p", "11434:11434",
+    "-v", "ollama_models:/root/.ollama"
+)
+
+if ($gpuMode -eq "gpu-low-vram") {
+    $ollamaArgs += @(
+        "--gpus", "device=0",
+        "-e", "NVIDIA_VISIBLE_DEVICES=all",
+        "-e", "NVIDIA_DRIVER_CAPABILITIES=compute,utility",
+        "-e", "OLLAMA_FLASH_ATTENTION=1",
+        "-e", "OLLAMA_KV_CACHE_TYPE=q8_0",
+        "-e", "OLLAMA_MAX_LOADED_MODELS=1",
+        "-e", "OLLAMA_NUM_PARALLEL=1"
+    )
+    $expectedEnv = "OLLAMA_KV_CACHE_TYPE=q8_0"
+} elseif ($gpuMode -eq "gpu-high-vram") {
+    $ollamaArgs += @(
+        "--gpus", "device=0",
+        "-e", "NVIDIA_VISIBLE_DEVICES=all",
+        "-e", "NVIDIA_DRIVER_CAPABILITIES=compute,utility",
+        "-e", "OLLAMA_FLASH_ATTENTION=1"
+    )
+    $expectedEnv = "OLLAMA_FLASH_ATTENTION=1"
+} else {
+    $ollamaArgs += @(
+        "-e", "OLLAMA_MAX_LOADED_MODELS=1",
+        "-e", "OLLAMA_NUM_PARALLEL=1"
+    )
+    $expectedEnv = "OLLAMA_MODE=cpu"
+    $ollamaArgs += @("-e", $expectedEnv)
+}
+
+$ollamaArgs += "ollama/ollama:latest"
+
+$ollamaExists  = docker ps -a --filter "name=^/ollama-llm$" --format "{{.Names}}"
+$needsRecreate = $false
+
+if ($ollamaExists) {
+    $envCheck = docker inspect ollama-llm --format "{{range .Config.Env}}{{println .}}{{end}}" 2>$null
+    if ($envCheck -notmatch [regex]::Escape($expectedEnv)) {
+        Write-Log "Profil container ollama-llm berubah (target: $gpuMode). Recreate..." -ForegroundColor Yellow
+        docker rm -f ollama-llm | Out-Null
+        $needsRecreate = $true
+    }
+}
+
+if (-not $ollamaExists -or $needsRecreate) {
+    Write-Log "Creating an ollama-llm container with the '$gpuMode' profile..." -ForegroundColor Cyan
+    docker @("run") @ollamaArgs | Out-Null
+} else {
+    $ollamaRunning = docker ps --filter "name=^/ollama-llm$" --format "{{.Names}}"
+    if (-not $ollamaRunning) {
+        Write-Log "Restarting the ollama-llm container." -ForegroundColor Yellow
+        docker start ollama-llm | Out-Null
+    }
+}
+
+Start-Sleep -Seconds 2
+if ($gpuMode -ne "cpu") {
+    $gpuCheck = docker exec ollama-llm nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>$null
+    if ($gpuCheck) {
+        Write-Log "[OK] ollama-llm is ready at http://host.docker.internal:11434 | Mode: $gpuMode | GPU: $gpuCheck" -ForegroundColor Green
+    } else {
+        Write-Log "[WARN] ollama-llm is running ($gpuMode), but nvidia-smi inside the container has not responded." -ForegroundColor Yellow
+    }
+} else {
+    Write-Log "[OK] ollama-llm siap di http://host.docker.internal:11434 | Mode: CPU-only" -ForegroundColor Green
+}
 
 
 # ==============================================================================
-# PHASE 2: NEXUS REPOSITORY, BINARY UPLOADS & INGRESS BRIDGE
+# PHASE 3 : NEXUS REPOSITORY & BINARY UPLOADS
 # ==============================================================================
 if (-not $AiOnly) {
-    Write-Phase "PHASE 2: NEXUS REPOSITORY & BINARY UPLOADS"
+    Write-Phase "PHASE 3 : NEXUS REPOSITORY & BINARY UPLOADS"
 
     $ProgressPreference = 'SilentlyContinue'
     $nexusUrl = "http://127.0.0.1:8082"
@@ -353,146 +522,15 @@ if (-not $AiOnly) {
         }
     }
     $ProgressPreference = 'Continue'
-
-    # INGRESS BRIDGE UNTUK DOCKER COMPOSE SERVICES (Jenkins, Nexus, SonarQube)
-    Write-Log "Configuring Ingress routing for Docker Compose services (Jenkins, Nexus, SonarQube)..." -ForegroundColor Cyan
-
-    $DockerHostIp = (Resolve-DnsName -Name "host.docker.internal" -Type A -ErrorAction SilentlyContinue | Select-Object -First 1).IPAddress
-    if ([string]::IsNullOrWhiteSpace($DockerHostIp)) {
-        $DockerHostIp = "192.168.65.254"
-    }
-
-    $ComposeIngressDir = Join-Path $ProjectRoot "k8s\compose-ingress"
-    if (-not (Test-Path $ComposeIngressDir)) {
-        New-Item -ItemType Directory -Path $ComposeIngressDir -Force | Out-Null
-    }
-
-    $ComposeBridgePath = Join-Path $ComposeIngressDir "docker-compose-ingress.yaml"
-    $ComposeBridgeContent = @"
-apiVersion: v1
-kind: Service
-metadata:
-  name: ext-jenkins
-  namespace: ingress-nginx
-spec:
-  ports:
-    - name: http
-      port: 8080
-      targetPort: 8080
----
-apiVersion: v1
-kind: Endpoints
-metadata:
-  name: ext-jenkins
-  namespace: ingress-nginx
-subsets:
-  - addresses:
-      - ip: $DockerHostIp
-    ports:
-      - name: http
-        port: 8080
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: ext-nexus
-  namespace: ingress-nginx
-spec:
-  ports:
-    - name: http
-      port: 8082
-      targetPort: 8082
----
-apiVersion: v1
-kind: Endpoints
-metadata:
-  name: ext-nexus
-  namespace: ingress-nginx
-subsets:
-  - addresses:
-      - ip: $DockerHostIp
-    ports:
-      - name: http
-        port: 8082
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: ext-sonarqube
-  namespace: ingress-nginx
-spec:
-  ports:
-    - name: http
-      port: 9002
-      targetPort: 9002
----
-apiVersion: v1
-kind: Endpoints
-metadata:
-  name: ext-sonarqube
-  namespace: ingress-nginx
-subsets:
-  - addresses:
-      - ip: $DockerHostIp
-    ports:
-      - name: http
-        port: 9002
----
-apiVersion: networking.k8s.io/v1
-kind: Ingress
-metadata:
-  name: docker-compose-ingress
-  namespace: ingress-nginx
-  annotations:
-    nginx.ingress.kubernetes.io/proxy-body-size: "0"
-    nginx.ingress.kubernetes.io/proxy-read-timeout: "600"
-    nginx.ingress.kubernetes.io/proxy-send-timeout: "600"
-spec:
-  ingressClassName: nginx
-  rules:
-    - host: $HostJenkins
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: ext-jenkins
-                port:
-                  number: 8080
-    - host: $HostNexus
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: ext-nexus
-                port:
-                  number: 8082
-    - host: $HostSonarQube
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: ext-sonarqube
-                port:
-                  number: 9002
-"@
-    Set-Content -Path $ComposeBridgePath -Value $ComposeBridgeContent -Encoding UTF8
-    kubectl apply -f $ComposeBridgePath | Out-Null
-    Write-Log "[OK] Docker Compose Ingress applied ($HostJenkins, $HostNexus, $HostSonarQube -> $DockerHostIp)." -ForegroundColor Green
 } else {
-    Write-Log "[SKIP] Skipping Nexus & Compose Ingress Bridge (-AiOnly active)." -ForegroundColor Yellow
+    Write-Log "[SKIP] Skipping Nexus setup (-AiOnly active)." -ForegroundColor Yellow
 }
 
 
 # ==============================================================================
-# PHASE 3: KUBERNETES CLUSTER VALIDATION, INGRESS-NGINX & METRICS-SERVER
+# PHASE 4 : KUBERNETES VALIDATION, HELM REPOS, INGRESS-NGINX, BRIDGE & METRICS
 # ==============================================================================
-Write-Phase "PHASE 3: KUBERNETES VALIDATION, INGRESS-NGINX & METRICS-SERVER"
+Write-Phase "PHASE 4 : KUBERNETES VALIDATION, INGRESS-NGINX & METRICS-SERVER"
 
 kubectl config use-context $KubeContext | Out-Null
 if (-not (Assert-KubeApiHealthy)) {
@@ -505,8 +543,17 @@ foreach ($coreNs in @("ingress-nginx", "argocd", $MinioNs, $MonNs, $AppNs)) {
     kubectl create namespace $coreNs --dry-run=client -o yaml | kubectl apply -f - | Out-Null
 }
 
+Write-Log "Updating Helm repositories..." -ForegroundColor Cyan
 helm repo add ingress-nginx https://kubernetes.github.io/ingress-nginx --force-update | Out-Null
 helm repo add argo https://argoproj.github.io/argo-helm --force-update | Out-Null
+helm repo add runix https://helm.runix.net --force-update | Out-Null
+if (-not $AiOnly) {
+    helm repo add hashicorp https://helm.releases.hashicorp.com --force-update | Out-Null
+}
+if ($WithMonitoring) {
+    helm repo add prometheus-community https://prometheus-community.github.io/helm-charts --force-update | Out-Null
+    helm repo add bitnami https://charts.bitnami.com/bitnami --force-update | Out-Null
+}
 helm repo update | Out-Null
 
 $null = cmd /c "kubectl delete validatingwebhookconfiguration ingress-nginx-admission --ignore-not-found=true 2>nul"
@@ -517,6 +564,82 @@ helm upgrade --install ingress-nginx ingress-nginx/ingress-nginx `
     --set controller.service.type=LoadBalancer `
     --wait --timeout 5m
 Write-Log "[OK] Ingress-Nginx Controller ready in namespace 'ingress-nginx'." -ForegroundColor Green
+
+if (-not $AiOnly) {
+    $DockerHostIp = (Resolve-DnsName -Name "host.docker.internal" -Type A -ErrorAction SilentlyContinue | Select-Object -First 1).IPAddress
+    if ([string]::IsNullOrWhiteSpace($DockerHostIp)) { $DockerHostIp = "192.168.65.254" }
+
+    $composeServices = @(
+        @{ Name = "ext-jenkins";   Host = $HostJenkins;   Port = 8080 },
+        @{ Name = "ext-nexus";     Host = $HostNexus;     Port = 8082 },
+        @{ Name = "ext-sonarqube"; Host = $HostSonarQube; Port = 9002 }
+    )
+
+    $yamlParts    = @()
+    $ingressRules = @()
+    foreach ($svc in $composeServices) {
+        $yamlParts += @"
+apiVersion: v1
+kind: Service
+metadata:
+  name: $($svc.Name)
+  namespace: ingress-nginx
+spec:
+  ports:
+    - name: http
+      port: $($svc.Port)
+      targetPort: $($svc.Port)
+---
+apiVersion: v1
+kind: Endpoints
+metadata:
+  name: $($svc.Name)
+  namespace: ingress-nginx
+subsets:
+  - addresses:
+      - ip: $DockerHostIp
+    ports:
+      - name: http
+        port: $($svc.Port)
+---
+"@
+        $ingressRules += @"
+    - host: $($svc.Host)
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: $($svc.Name)
+                port:
+                  number: $($svc.Port)
+"@
+    }
+
+    $ComposeIngressDir = Join-Path $ProjectRoot "k8s\ingress"
+    New-Item -ItemType Directory -Path $ComposeIngressDir -Force | Out-Null
+    $ComposeBridgePath = Join-Path $ComposeIngressDir "docker-compose-ingress.yaml"
+
+    $finalYaml = ($yamlParts -join "`n") + @"
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: docker-compose-ingress
+  namespace: ingress-nginx
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-body-size: "0"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "600"
+spec:
+  ingressClassName: nginx
+  rules:
+$($ingressRules -join "`n")
+"@
+    Set-Content -Path $ComposeBridgePath -Value $finalYaml -Encoding UTF8
+    kubectl apply -f $ComposeBridgePath | Out-Null
+    Write-Log "[OK] Docker Compose Ingress applied ($HostJenkins, $HostNexus, $HostSonarQube -> $DockerHostIp)." -ForegroundColor Green
+}
 
 Write-Log "Deploying & patching Metrics-Server for HPA and resource metrics..." -ForegroundColor Cyan
 kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml | Out-Null
@@ -532,71 +655,22 @@ if ($msArgs -notmatch "--kubelet-insecure-tls") {
     Write-Log "[OK] metrics-server already configured with --kubelet-insecure-tls." -ForegroundColor Green
 }
 
-# Re-apply Docker Compose Ingress setelah Ingress-Nginx Controller benar-benar ready
-$ComposeBridgePath = Join-Path $ProjectRoot "k8s\compose-ingress\docker-compose-ingress.yaml"
-if (Test-Path $ComposeBridgePath) {
-    kubectl apply -f $ComposeBridgePath | Out-Null
-    Write-Log "[OK] Docker Compose Ingress re-applied ($HostJenkins, $HostNexus, $HostSonarQube)." -ForegroundColor Green
-}
-
 kubectl rollout status deployment/metrics-server -n kube-system --timeout=120s | Out-Null
 Write-Log "[OK] Metrics-Server ready in namespace 'kube-system'." -ForegroundColor Green
 
 
 # ==============================================================================
-# PHASE 4: ARGO CD SETUP + INGRESS
+# PHASE 5 : ARGO CD SETUP + INGRESS
 # ==============================================================================
-Write-Phase "PHASE 4: ARGO CD SETUP, CRD FIX & INGRESS"
+Write-Phase "PHASE 5 : ARGO CD SETUP & INGRESS"
 
-if (-not (Assert-KubeApiHealthy)) {
-    Write-Log "[ERROR] Kubernetes cluster ($KubeContext) tidak merespons sebelum Phase 4." -ForegroundColor Red
+$ArgoValuesPath = Join-Path $ProjectRoot "k8s\argocd\argocd-values.yaml"
+if (-not (Test-Path $ArgoValuesPath)) {
+    Write-Log "[ERROR] File tidak ditemukan: $ArgoValuesPath" -ForegroundColor Red
     exit 1
 }
 
-$ArgoManifestsDir = Join-Path $ProjectRoot "k8s\argocd"
-if (-not (Test-Path $ArgoManifestsDir)) {
-    New-Item -ItemType Directory -Path $ArgoManifestsDir -Force | Out-Null
-}
-
-$ArgoValuesPath = Join-Path $ArgoManifestsDir "argocd-values.yaml"
-$ArgoValuesContent = @"
-configs:
-  params:
-    server.insecure: true
-
-dex:
-  enabled: false
-
-notifications:
-  enabled: false
-
-applicationSet:
-  enabled: false
-
-controller:
-  resources:
-    requests:
-      memory: "256Mi"
-    limits:
-      memory: "512Mi"
-
-server:
-  resources:
-    requests:
-      memory: "128Mi"
-    limits:
-      memory: "256Mi"
-
-repoServer:
-  resources:
-    requests:
-      memory: "128Mi"
-    limits:
-      memory: "256Mi"
-"@
-Set-Content -Path $ArgoValuesPath -Value $ArgoValuesContent -Encoding UTF8
-
-$isHelmArgo = cmd /c "helm status argocd -n argocd 2>nul"
+$null = cmd /c "helm status argocd -n argocd 2>nul"
 if ($LASTEXITCODE -ne 0) {
     $null = cmd /c "kubectl delete deploy,sts,svc,cm -l app.kubernetes.io/part-of=argocd -n argocd --ignore-not-found=true 2>nul"
 }
@@ -608,68 +682,38 @@ helm upgrade --install argocd argo/argo-cd `
     -f $ArgoValuesPath `
     --wait --timeout 10m
 
-$argocdPass = Get-RequiredEnv "ARGOCD_PASSWORD"
-$bcryptOutput = kubectl exec -n argocd deploy/argocd-server -- argocd account bcrypt --password $argocdPass
+$bcryptOutput = kubectl exec -n argocd deploy/argocd-server -- argocd account bcrypt --password $ArgoPass
 $bcryptHash   = ($bcryptOutput | Select-Object -Last 1).Trim()
 $encodedHash  = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($bcryptHash))
 $encodedMtime = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes((Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")))
-$patchContent = "{ `"data`": { `"admin.password`": `"$encodedHash`", `"admin.passwordMtime`": `"$encodedMtime`" } }"
 $patchFile    = Join-Path $ProjectRoot "argo-patch.json"
-$patchContent | Out-File -FilePath $patchFile -Encoding ascii
+"{ `"data`": { `"admin.password`": `"$encodedHash`", `"admin.passwordMtime`": `"$encodedMtime`" } }" | Out-File -FilePath $patchFile -Encoding ascii
 kubectl patch secret argocd-secret -n argocd --type='merge' --patch-file $patchFile | Out-Null
 Remove-Item $patchFile -ErrorAction SilentlyContinue
 $null = cmd /c "kubectl delete secret argocd-initial-admin-secret -n argocd --ignore-not-found=true 2>nul"
-
-# Pastikan Application self-managed 'argocd' tidak tertinggal (ArgoCD dikelola via Helm)
 $null = cmd /c "kubectl delete application argocd -n argocd --ignore-not-found=true 2>nul"
 
-$ArgoIngressPath = Join-Path $ArgoManifestsDir "argocd-ingress.yaml"
-$ArgoIngressContent = @"
-apiVersion: networking.k8s.io/v1
-kind: Ingress
-metadata:
-  name: argocd-ingress
-  namespace: argocd
-  annotations:
-    nginx.ingress.kubernetes.io/backend-protocol: "HTTP"
-spec:
-  ingressClassName: nginx
-  rules:
-    - host: $HostArgoCD
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: argocd-server
-                port:
-                  number: 80
-"@
-Set-Content -Path $ArgoIngressPath -Value $ArgoIngressContent -Encoding UTF8
-kubectl apply -f $ArgoIngressPath | Out-Null
+Apply-SimpleIngress -Name "argocd-ingress" -Namespace "argocd" -HostName $HostArgoCD -ServiceName "argocd-server" -Port 80 `
+    -Annotations @('nginx.ingress.kubernetes.io/backend-protocol: "HTTP"')
 
 kubectl rollout restart deploy/argocd-server -n argocd | Out-Null
 kubectl rollout status deploy/argocd-server -n argocd --timeout=120s
 
-# Daftarkan & trigger sync semua aplikasi ArgoCD dari application.yaml
 $AppManifest = Join-Path $ProjectRoot "k8s\argocd\application.yaml"
 if (Test-Path $AppManifest) {
-    Write-Log "Mendaftarkan ArgoCD Applications dari $AppManifest..." -ForegroundColor Cyan
+    Write-Log "Registering ArgoCD Applications from $AppManifest." -ForegroundColor Cyan
     kubectl apply -f $AppManifest | Out-Null
-    Write-Log "[OK] ArgoCD Applications (node-app-dev, staging, prod) terdaftar (auto-sync aktif)." -ForegroundColor Green
+    Write-Log "[OK] ArgoCD Applications registered (auto-sync enabled)." -ForegroundColor Green
 } else {
-    Write-Log "[WARN] Manifest tidak ditemukan di $AppManifest, melewati registrasi aplikasi." -ForegroundColor Yellow
+    Write-Log "[WARN] Manifest not found at $AppManifest; skipping application registration." -ForegroundColor Yellow
 }
 
-# ==============================================================================
-# PHASE 5: PGADMIN SETUP IN MONITORING NAMESPACE ($MonNs)
-# ==============================================================================
-Write-Phase "PHASE 5: PGADMIN SETUP IN NAMESPACE '$MonNs'"
 
-kubectl create namespace $MonNs --dry-run=client -o yaml | kubectl apply -f - | Out-Null
+# ==============================================================================
+# PHASE 6 : PGADMIN SETUP IN MONITORING NAMESPACE ($MonNs)
+# ==============================================================================
+Write-Phase "PHASE 6 : PGADMIN SETUP IN NAMESPACE '$MonNs'"
 
-# Auto-load server config PostgreSQL ke PGAdmin (servers.json)
 $PgServersJsonPath = Join-Path $ProjectRoot "config\postgres17-connect.json"
 if (-not (Test-Path $PgServersJsonPath)) {
     $PgServersJsonPath = Join-Path $ProjectRoot "postgres17-connect.json"
@@ -678,14 +722,12 @@ if (-not (Test-Path $PgServersJsonPath)) {
 $PgServersArgs = @()
 if (Test-Path $PgServersJsonPath) {
     $PgServersJsonHelmPath = $PgServersJsonPath -replace '\\', '/'
-    Write-Log "Memuat config server PostgreSQL dari $PgServersJsonPath..." -ForegroundColor Cyan
+    Write-Log "Loading PostgreSQL server config from $PgServersJsonPath." -ForegroundColor Cyan
     $PgServersArgs = @("--set-file", "serverDefinitions.servers\.json=$PgServersJsonHelmPath")
 } else {
-    Write-Log "[WARN] postgres17-connect.json tidak ditemukan, PGAdmin dipasang tanpa preset server." -ForegroundColor Yellow
+    Write-Log "[WARN] postgres17-connect.json not found; PGAdmin installed without server presets." -ForegroundColor Yellow
 }
 
-helm repo add runix https://helm.runix.net --force-update | Out-Null
-helm repo update | Out-Null
 helm upgrade --install pgadmin runix/pgadmin4 -n $MonNs `
     --set env.email="$PgAdminEmail" `
     --set env.password="$PgAdminPass" `
@@ -693,45 +735,19 @@ helm upgrade --install pgadmin runix/pgadmin4 -n $MonNs `
     --set service.port=8081 `
     @PgServersArgs `
     --wait --timeout 180s | Out-Null
-Write-Log "[OK] PGAdmin deployed in namespace '$MonNs' (http://localhost:8081)." -ForegroundColor Green
 
-$PgAdminIngressPath = Join-Path $ProjectRoot "k8s\pgadmin-ingress.yaml"
-$PgAdminIngressContent = @"
-apiVersion: networking.k8s.io/v1
-kind: Ingress
-metadata:
-  name: pgadmin-ingress
-  namespace: $MonNs
-spec:
-  ingressClassName: nginx
-  rules:
-    - host: $HostPgAdmin
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: pgadmin-pgadmin4
-                port:
-                  number: 8081
-"@
-Set-Content -Path $PgAdminIngressPath -Value $PgAdminIngressContent -Encoding UTF8
-kubectl apply -f $PgAdminIngressPath | Out-Null
-Write-Log "[OK] PGAdmin Ingress configured at http://$HostPgAdmin." -ForegroundColor Green
+Apply-SimpleIngress -Name "pgadmin-ingress" -Namespace $MonNs -HostName $HostPgAdmin -ServiceName "pgadmin-pgadmin4" -Port 8081
+Write-Log "[OK] PGAdmin ready at http://$HostPgAdmin (NS: $MonNs)." -ForegroundColor Green
+
 
 # ==============================================================================
-# PHASE 6: HASHICORP VAULT IN '$MinioNs' (Idempotent Deploy, Auto-Unseal & Secret Sync)
+# PHASE 7 : HASHICORP VAULT IN '$MinioNs' (Idempotent Deploy, Auto-Unseal & Sync)
 # ==============================================================================
 $vaultRootToken = "Skipped (-AiOnly active)"
 if (-not $AiOnly) {
-    Write-Phase "PHASE 6: HASHICORP VAULT (NAMESPACE: $MinioNs)"
+    Write-Phase "PHASE 7 : HASHICORP VAULT (NAMESPACE: $MinioNs)"
 
     $keyFile = Join-Path $ProjectRoot "vault-keys.json"
-
-    kubectl create namespace $MinioNs --dry-run=client -o yaml | kubectl apply -f - | Out-Null
-    helm repo add hashicorp https://helm.releases.hashicorp.com --force-update | Out-Null
-    helm repo update | Out-Null
 
     helm upgrade --install vault hashicorp/vault -n $MinioNs `
         --set "server.dev.enabled=false" `
@@ -757,8 +773,7 @@ if (-not $AiOnly) {
     }
 
     Start-Sleep -Seconds 5
-    $vaultStatusJson = cmd /c "kubectl exec -n $MinioNs vault-0 -- vault status -format=json 2>nul"
-    $vaultStatus     = ($vaultStatusJson -join "`n") | ConvertFrom-Json
+    $vaultStatus = ((cmd /c "kubectl exec -n $MinioNs vault-0 -- vault status -format=json 2>nul") -join "`n") | ConvertFrom-Json
 
     if (-not $vaultStatus.initialized) {
         kubectl exec -n $MinioNs vault-0 -- vault operator init -key-shares=1 -key-threshold=1 -format=json | Out-File -FilePath $keyFile -Encoding utf8
@@ -770,15 +785,13 @@ if (-not $AiOnly) {
     $unsealKey      = $vaultKeys.unseal_keys_b64[0]
     $vaultRootToken = $vaultKeys.root_token
 
-    $vaultStatusJson = cmd /c "kubectl exec -n $MinioNs vault-0 -- vault status -format=json 2>nul"
-    $vaultStatus     = ($vaultStatusJson -join "`n") | ConvertFrom-Json
+    $vaultStatus = ((cmd /c "kubectl exec -n $MinioNs vault-0 -- vault status -format=json 2>nul") -join "`n") | ConvertFrom-Json
     if ($vaultStatus.sealed) {
         kubectl exec -n $MinioNs vault-0 -- vault operator unseal $unsealKey | Out-Null
     }
 
     kubectl exec -n $MinioNs vault-0 -- vault login $vaultRootToken | Out-Null
-    $secretsListJson = cmd /c "kubectl exec -n $MinioNs vault-0 -- vault secrets list -format=json 2>nul"
-    $secretsList     = ($secretsListJson -join "`n") | ConvertFrom-Json
+    $secretsList = ((cmd /c "kubectl exec -n $MinioNs vault-0 -- vault secrets list -format=json 2>nul") -join "`n") | ConvertFrom-Json
     if (-not $secretsList.'secret/') {
         kubectl exec -n $MinioNs vault-0 -- vault secrets enable -path=secret -version=2 kv | Out-Null
     }
@@ -802,9 +815,8 @@ if (-not $AiOnly) {
         $kvArgs = @("kv", "put", $path)
         $hasValues = $false
         foreach ($k in $pairs.Keys) {
-            $val = $pairs[$k]
-            if (-not [string]::IsNullOrEmpty($val)) {
-                $kvArgs += "$k=$val"
+            if (-not [string]::IsNullOrEmpty($pairs[$k])) {
+                $kvArgs += "$k=$($pairs[$k])"
                 $hasValues = $true
             }
         }
@@ -812,44 +824,20 @@ if (-not $AiOnly) {
             kubectl exec -n $MinioNs vault-0 -- vault @kvArgs | Out-Null
         }
     }
-    Write-Log "[OK] Vault ready in '$MinioNs' and credentials synced from .env." -ForegroundColor Green
 
-    $VaultIngressPath = Join-Path $ProjectRoot "k8s\vault-ingress.yaml"
-    $VaultIngressContent = @"
-apiVersion: networking.k8s.io/v1
-kind: Ingress
-metadata:
-  name: vault-ingress
-  namespace: $MinioNs
-  annotations:
-    nginx.ingress.kubernetes.io/backend-protocol: "HTTP"
-spec:
-  ingressClassName: nginx
-  rules:
-    - host: $HostVault
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: vault
-                port:
-                  number: 8200
-"@
-    Set-Content -Path $VaultIngressPath -Value $VaultIngressContent -Encoding UTF8
-    kubectl apply -f $VaultIngressPath | Out-Null
-    Write-Log "[OK] Vault UI Ingress configured at http://$HostVault (NS: $MinioNs)." -ForegroundColor Green
+    Apply-SimpleIngress -Name "vault-ingress" -Namespace $MinioNs -HostName $HostVault -ServiceName "vault" -Port 8200 `
+        -Annotations @('nginx.ingress.kubernetes.io/backend-protocol: "HTTP"')
+    Write-Log "[OK] Vault ready at http://$HostVault (NS: $MinioNs) and credentials synced." -ForegroundColor Green
 } else {
     Write-Log "[SKIP] Skipping HashiCorp Vault (-AiOnly active)." -ForegroundColor Yellow
 }
 
 
 # ==============================================================================
-# PHASE 7: AUTOMATED SONARQUBE CONFIGURATION & TOKEN GENERATION
+# PHASE 8 : AUTOMATED SONARQUBE CONFIGURATION & TOKEN GENERATION
 # ==============================================================================
 if (-not $AiOnly) {
-    Write-Phase "PHASE 7: AUTOMATED SONARQUBE CONFIGURATION"
+    Write-Phase "PHASE 8 : AUTOMATED SONARQUBE CONFIGURATION"
 
     $sonarUrl = "http://localhost:9002"
     $username = "admin"
@@ -858,32 +846,26 @@ if (-not $AiOnly) {
     for ($retryCount = 1; $retryCount -le 30; $retryCount++) {
         try {
             $response = Invoke-RestMethod -Uri "$sonarUrl/api/system/status" -Method Get -TimeoutSec 5
-            if ($response.status -eq "UP") {
-                $isUp = $true
-                break
-            }
+            if ($response.status -eq "UP") { $isUp = $true; break }
         } catch {
             Start-Sleep -Seconds 5
         }
     }
     if (-not $isUp) { Write-Log "[ERROR] SonarQube failed to respond in time." -ForegroundColor Red; exit 1 }
 
-    $authString     = "{0}:{1}" -f $username, $SonarPass
-    $base64AuthInfo = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($authString))
+    $base64AuthInfo = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes(("{0}:{1}" -f $username, $SonarPass)))
     $headers        = @{ Authorization = "Basic $base64AuthInfo" }
     try {
         Invoke-RestMethod -Uri "$sonarUrl/api/authentication/validate" -Method Get -Headers $headers -ErrorAction Stop | Out-Null
     } catch {
-        $defaultAuthString = "{0}:admin" -f $username
-        $defaultBase64     = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($defaultAuthString))
-        $defaultHeaders    = @{ Authorization = "Basic $defaultBase64" }
-        $body              = @{ login = "admin"; previousPassword = "admin"; password = $SonarPass }
+        $defaultBase64  = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes(("{0}:admin" -f $username)))
+        $defaultHeaders = @{ Authorization = "Basic $defaultBase64" }
+        $body           = @{ login = "admin"; previousPassword = "admin"; password = $SonarPass }
         Invoke-RestMethod -Uri "$sonarUrl/api/users/change_password" -Method Post -Headers $defaultHeaders -Body $body -ContentType "application/x-www-form-urlencoded" -ErrorAction Stop | Out-Null
     }
 
     $projectKey  = "node-app-backend"
-    $projectName = "Node JS Backend App"
-    $encodedName = [uri]::EscapeDataString($projectName)
+    $encodedName = [uri]::EscapeDataString("Node JS Backend App")
     try {
         Invoke-RestMethod -Uri "$sonarUrl/api/projects/create?project=$projectKey&name=$encodedName" -Method Post -Headers $headers -ContentType "application/x-www-form-urlencoded" -ErrorAction Stop | Out-Null
     } catch {}
@@ -908,417 +890,155 @@ if (-not $AiOnly) {
     Write-Log "[SKIP] Skipping SonarQube configuration (-AiOnly active)." -ForegroundColor Yellow
 }
 
+
 # ==============================================================================
-# PHASE 8: MINIO (S3 OBJECT STORAGE) DI NAMESPACE '$MinioNs'
+# PHASE 9 : MINIO (S3 OBJECT STORAGE) DI NAMESPACE '$MinioNs'
 # ==============================================================================
-$MonReleaseMinio     = if ($env:RELEASE_MINIO) { $env:RELEASE_MINIO } else { "minio" }
-$MonMinioEndpoint    = if ($env:MINIO_ENDPOINT) { $env:MINIO_ENDPOINT } else { "$MonReleaseMinio.$MinioNs.svc.cluster.local:9000" }
-$MonMinioImg         = if ($env:MINIO_IMAGE) { $env:MINIO_IMAGE } else { "pgsty/minio:latest" }
-$MonMinioCliImg      = if ($env:MINIO_CLI_IMAGE) { $env:MINIO_CLI_IMAGE } else { "amazon/aws-cli:latest" }
-$MonMinioMemReq      = if ($env:MINIO_MEM_REQUEST) { $env:MINIO_MEM_REQUEST } else { "256Mi" }
-$MonMinioMemLim      = if ($env:MINIO_MEM_LIMIT) { $env:MINIO_MEM_LIMIT } else { "512Mi" }
+$MonReleaseMinio  = if ($env:RELEASE_MINIO) { $env:RELEASE_MINIO } else { "minio" }
+$MonMinioEndpoint = if ($env:MINIO_ENDPOINT) { $env:MINIO_ENDPOINT } else { "$MonReleaseMinio.$MinioNs.svc.cluster.local:9000" }
+$MonMinioImg      = if ($env:MINIO_IMAGE) { $env:MINIO_IMAGE } else { "pgsty/minio:latest" }
+$MonMinioCliImg   = if ($env:MINIO_CLI_IMAGE) { $env:MINIO_CLI_IMAGE } else { "amazon/aws-cli:latest" }
+$MonMinioMemReq   = if ($env:MINIO_MEM_REQUEST) { $env:MINIO_MEM_REQUEST } else { "256Mi" }
+$MonMinioMemLim   = if ($env:MINIO_MEM_LIMIT) { $env:MINIO_MEM_LIMIT } else { "512Mi" }
 
-Write-Phase "PHASE 8: MINIO (S3 OBJECT STORAGE) (NAMESPACE: $MinioNs)"
+Write-Phase "PHASE 9 : MINIO (S3 OBJECT STORAGE) (NAMESPACE: $MinioNs)"
 
-kubectl create namespace $MinioNs --dry-run=client -o yaml | kubectl apply -f - | Out-Null
-
-$MinioManifestsDir = Join-Path $ProjectRoot "k8s\minio"
-if (-not (Test-Path $MinioManifestsDir)) {
-    New-Item -ItemType Directory -Path $MinioManifestsDir -Force | Out-Null
-}
-
-$MinioManifestPath = Join-Path $MinioManifestsDir "minio-stack.yaml"
-$MinioManifestContent = @"
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: $MonReleaseMinio
-  namespace: $MinioNs
-spec:
-  selector:
-    matchLabels:
-      app: $MonReleaseMinio
-  strategy:
-    type: Recreate
-  template:
-    metadata:
-      labels:
-        app: $MonReleaseMinio
-    spec:
-      containers:
-        - name: minio
-          image: $MonMinioImg
-          args:
-            - server
-            - /data
-            - --console-address
-            - ":9001"
-          env:
-            - name: MINIO_ROOT_USER
-              value: "$MonMinioUser"
-            - name: MINIO_ROOT_PASSWORD
-              value: "$MonMinioPass"
-            - name: MINIO_BROWSER_REDIRECT_URL
-              value: "http://$HostMinio"
-          ports:
-            - containerPort: 9000
-              name: api
-            - containerPort: 9001
-              name: console
-          resources:
-            requests:
-              memory: "$MonMinioMemReq"
-            limits:
-              memory: "$MonMinioMemLim"
-          volumeMounts:
-            - name: data
-              mountPath: /data
-      volumes:
-        - name: data
-          emptyDir: {}
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: $MonReleaseMinio
-  namespace: $MinioNs
-spec:
-  selector:
-    app: $MonReleaseMinio
-  ports:
-    - name: api
-      port: 9000
-      targetPort: 9000
-    - name: console
-      port: 9001
-      targetPort: 9001
----
-apiVersion: batch/v1
-kind: Job
-metadata:
-  name: minio-create-bucket
-  namespace: $MinioNs
-spec:
-  template:
-    spec:
-      restartPolicy: OnFailure
-      containers:
-        - name: mc
-          image: $MonMinioCliImg
-          env:
-            - name: AWS_ACCESS_KEY_ID
-              value: "$MonMinioUser"
-            - name: AWS_SECRET_ACCESS_KEY
-              value: "$MonMinioPass"
-            - name: AWS_DEFAULT_REGION
-              value: "us-east-1"
-          command:
-            - /bin/sh
-            - -c
-            - |
-              until aws --endpoint-url http://$MonReleaseMinio`:9000 s3 ls; do sleep 2; done;
-              aws --endpoint-url http://$MonReleaseMinio`:9000 s3 mb s3://$MonMinioBucket || true;
-"@
-Set-Content -Path $MinioManifestPath -Value $MinioManifestContent -Encoding UTF8
-
-$MinioIngressPath = Join-Path $MinioManifestsDir "minio-ingress.yaml"
-$MinioIngressContent = @"
-apiVersion: networking.k8s.io/v1
-kind: Ingress
-metadata:
-  name: minio-ingress
-  namespace: $MinioNs
-  annotations:
-    nginx.ingress.kubernetes.io/proxy-body-size: "0"
-    nginx.ingress.kubernetes.io/proxy-http-version: "1.1"
-    nginx.ingress.kubernetes.io/proxy-read-timeout: "600"
-    nginx.ingress.kubernetes.io/proxy-send-timeout: "600"
-spec:
-  ingressClassName: nginx
-  rules:
-    - host: $HostMinio
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: $MonReleaseMinio
-                port:
-                  number: 9001
-"@
-Set-Content -Path $MinioIngressPath -Value $MinioIngressContent -Encoding UTF8
-
+$MinioManifestPath = Join-Path $ProjectRoot "k8s\minio\minio-stack.yaml"
 kubectl delete job minio-create-bucket -n $MinioNs --ignore-not-found | Out-Null
-kubectl apply -f $MinioManifestPath | Out-Null
-kubectl apply -f $MinioIngressPath | Out-Null
+
+$minioYaml = Render-YamlTemplate -TemplatePath $MinioManifestPath -Tokens @{
+    "__MINIO_RELEASE__" = $MonReleaseMinio
+    "__MINIO_NS__"      = $MinioNs
+    "__MINIO_IMG__"     = $MonMinioImg
+    "__MINIO_CLI_IMG__" = $MonMinioCliImg
+    "__MINIO_USER__"    = $MonMinioUser
+    "__MINIO_PASS__"    = $MonMinioPass
+    "__HOST_MINIO__"    = $HostMinio
+    "__MINIO_MEM_REQ__" = $MonMinioMemReq
+    "__MINIO_MEM_LIM__" = $MonMinioMemLim
+    "__MINIO_BUCKET__"  = $MonMinioBucket
+}
+$minioYaml | kubectl apply -f - | Out-Null
+
+Apply-SimpleIngress -Name "minio-ingress" -Namespace $MinioNs -HostName $HostMinio -ServiceName $MonReleaseMinio -Port 9001 `
+    -Annotations @(
+        'nginx.ingress.kubernetes.io/proxy-body-size: "0"',
+        'nginx.ingress.kubernetes.io/proxy-http-version: "1.1"',
+        'nginx.ingress.kubernetes.io/proxy-read-timeout: "600"',
+        'nginx.ingress.kubernetes.io/proxy-send-timeout: "600"'
+    )
 
 kubectl wait --for=condition=ready pod -l app=$MonReleaseMinio -n $MinioNs --timeout=240s
 kubectl wait --for=condition=complete job/minio-create-bucket -n $MinioNs --timeout=240s
 Write-Log "[OK] MinIO (S3) ready at http://$HostMinio (NS: $MinioNs)." -ForegroundColor Green
 
-# ==============================================================================
-# PHASE 9: OBSERVABILITY STACK (Prometheus + Thanos + Grafana)
-# ==============================================================================
-$MonReleaseProm      = if ($env:RELEASE_PROM) { $env:RELEASE_PROM } else { "kube-prom" }
-$PromReplicas        = if ($env:PROM_REPLICAS) { $env:PROM_REPLICAS } else { "1" }
-$PromRetention       = if ($env:PROM_RETENTION) { $env:PROM_RETENTION } else { "6h" }
-$PromCpuReq          = if ($env:PROM_CPU_REQUEST) { $env:PROM_CPU_REQUEST } else { "250m" }
-$PromMemReq          = if ($env:PROM_MEM_REQUEST) { $env:PROM_MEM_REQUEST } else { "512Mi" }
-$PromCpuLim          = if ($env:PROM_CPU_LIMIT) { $env:PROM_CPU_LIMIT } else { "500m" }
-$PromMemLim          = if ($env:PROM_MEM_LIMIT) { $env:PROM_MEM_LIMIT } else { "1Gi" }
 
-$MonReleaseThanos    = if ($env:RELEASE_THANOS) { $env:RELEASE_THANOS } else { "thanos" }
-$ThanosRegistry      = if ($env:THANOS_IMAGE_REGISTRY) { $env:THANOS_IMAGE_REGISTRY } else { "quay.io" }
-$ThanosRepo          = if ($env:THANOS_IMAGE_REPO) { $env:THANOS_IMAGE_REPO } else { "thanos/thanos" }
-$ThanosTag           = if ($env:THANOS_IMAGE_TAG) { $env:THANOS_IMAGE_TAG } else { "v0.37.2" }
-$ThanosStorePersist  = if ($env:THANOS_STORE_PERSISTENCE) { $env:THANOS_STORE_PERSISTENCE } else { "false" }
-$ThanosCompPersist   = if ($env:THANOS_COMPACTOR_PERSISTENCE) { $env:THANOS_COMPACTOR_PERSISTENCE } else { "false" }
-$ThanosQMemReq       = if ($env:THANOS_QUERY_MEM_REQUEST) { $env:THANOS_QUERY_MEM_REQUEST } else { "128Mi" }
-$ThanosQMemLim       = if ($env:THANOS_QUERY_MEM_LIMIT) { $env:THANOS_QUERY_MEM_LIMIT } else { "256Mi" }
-$ThanosSMemReq       = if ($env:THANOS_STORE_MEM_REQUEST) { $env:THANOS_STORE_MEM_REQUEST } else { "512Mi" }
-$ThanosSMemLim       = if ($env:THANOS_STORE_MEM_LIMIT) { $env:THANOS_STORE_MEM_LIMIT } else { "1Gi" }
-$ThanosCMemReq       = if ($env:THANOS_COMPACTOR_MEM_REQUEST) { $env:THANOS_COMPACTOR_MEM_REQUEST } else { "128Mi" }
-$ThanosCMemLim       = if ($env:THANOS_COMPACTOR_MEM_LIMIT) { $env:THANOS_COMPACTOR_MEM_LIMIT } else { "256Mi" }
+# ==============================================================================
+# PHASE 10 : OBSERVABILITY STACK (Prometheus + Thanos + Grafana)
+# ==============================================================================
+$MonReleaseProm     = if ($env:RELEASE_PROM) { $env:RELEASE_PROM } else { "kube-prom" }
+$PromReplicas       = if ($env:PROM_REPLICAS) { $env:PROM_REPLICAS } else { "1" }
+$PromRetention      = if ($env:PROM_RETENTION) { $env:PROM_RETENTION } else { "6h" }
+$PromCpuReq         = if ($env:PROM_CPU_REQUEST) { $env:PROM_CPU_REQUEST } else { "250m" }
+$PromMemReq         = if ($env:PROM_MEM_REQUEST) { $env:PROM_MEM_REQUEST } else { "512Mi" }
+$PromCpuLim         = if ($env:PROM_CPU_LIMIT) { $env:PROM_CPU_LIMIT } else { "500m" }
+$PromMemLim         = if ($env:PROM_MEM_LIMIT) { $env:PROM_MEM_LIMIT } else { "1Gi" }
+
+$MonReleaseThanos   = if ($env:RELEASE_THANOS) { $env:RELEASE_THANOS } else { "thanos" }
+$ThanosRegistry     = if ($env:THANOS_IMAGE_REGISTRY) { $env:THANOS_IMAGE_REGISTRY } else { "quay.io" }
+$ThanosRepo         = if ($env:THANOS_IMAGE_REPO) { $env:THANOS_IMAGE_REPO } else { "thanos/thanos" }
+$ThanosTag          = if ($env:THANOS_IMAGE_TAG) { $env:THANOS_IMAGE_TAG } else { "v0.37.2" }
+$ThanosStorePersist = if ($env:THANOS_STORE_PERSISTENCE) { $env:THANOS_STORE_PERSISTENCE } else { "false" }
+$ThanosCompPersist  = if ($env:THANOS_COMPACTOR_PERSISTENCE) { $env:THANOS_COMPACTOR_PERSISTENCE } else { "false" }
+$ThanosQMemReq      = if ($env:THANOS_QUERY_MEM_REQUEST) { $env:THANOS_QUERY_MEM_REQUEST } else { "128Mi" }
+$ThanosQMemLim      = if ($env:THANOS_QUERY_MEM_LIMIT) { $env:THANOS_QUERY_MEM_LIMIT } else { "256Mi" }
+$ThanosSMemReq      = if ($env:THANOS_STORE_MEM_REQUEST) { $env:THANOS_STORE_MEM_REQUEST } else { "512Mi" }
+$ThanosSMemLim      = if ($env:THANOS_STORE_MEM_LIMIT) { $env:THANOS_STORE_MEM_LIMIT } else { "1Gi" }
+$ThanosCMemReq      = if ($env:THANOS_COMPACTOR_MEM_REQUEST) { $env:THANOS_COMPACTOR_MEM_REQUEST } else { "128Mi" }
+$ThanosCMemLim      = if ($env:THANOS_COMPACTOR_MEM_LIMIT) { $env:THANOS_COMPACTOR_MEM_LIMIT } else { "256Mi" }
 
 if ($WithMonitoring) {
-    Write-Phase "PHASE 9: OBSERVABILITY STACK (Prometheus + Thanos + Grafana)"
+    Write-Phase "PHASE 10 : OBSERVABILITY STACK (Prometheus + Thanos + Grafana)"
 
-    if (-not (Assert-KubeApiHealthy)) {
-        Write-Log "[ERROR] Kubernetes API server tidak merespons sebelum Phase 9." -ForegroundColor Red
-        exit 1
+    # 1. Thanos Objstore Secret
+    $objstoreYaml = Render-YamlTemplate -TemplatePath (Join-Path $ProjectRoot "k8s\monitoring\thanos-objstore-secret.yaml") -Tokens @{
+        "__MON_NS__"         = $MonNs
+        "__MINIO_BUCKET__"   = $MonMinioBucket
+        "__MINIO_ENDPOINT__" = $MonMinioEndpoint
+        "__MINIO_USER__"     = $MonMinioUser
+        "__MINIO_PASS__"     = $MonMinioPass
     }
+    $objstoreYaml | kubectl apply -f - | Out-Null
+    Clear-StuckMonitoringCrds
 
-    kubectl create namespace $MonNs --dry-run=client -o yaml | kubectl apply -f - | Out-Null
-
-    $MonitoringManifestsDir = Join-Path $ProjectRoot "k8s\monitoring"
-    if (-not (Test-Path $MonitoringManifestsDir)) {
-        New-Item -ItemType Directory -Path $MonitoringManifestsDir -Force | Out-Null
+    # 2. Prometheus Values
+    $PromValuesTemp = "$env:TEMP\prom-values-rendered.yaml"
+    Render-YamlTemplate -TemplatePath (Join-Path $ProjectRoot "k8s\monitoring\prom-values.yaml") -OutFile $PromValuesTemp -Tokens @{
+        "__GRAFANA_PASS__"   = $GrafanaPass
+        "__PROM_REPLICAS__"  = $PromReplicas
+        "__PROM_RETENTION__" = $PromRetention
+        "__KUBE_CONTEXT__"   = $KubeContext
+        "__PROM_CPU_REQ__"   = $PromCpuReq
+        "__PROM_MEM_REQ__"   = $PromMemReq
+        "__PROM_CPU_LIM__"   = $PromCpuLim
+        "__PROM_MEM_LIM__"   = $PromMemLim
     }
-
-    $ObjstoreSecretPath = Join-Path $MonitoringManifestsDir "thanos-objstore-secret.yaml"
-    $ObjstoreSecretContent = @"
-apiVersion: v1
-kind: Secret
-metadata:
-  name: thanos-objstore-config
-  namespace: $MonNs
-type: Opaque
-stringData:
-  objstore.yml: |
-    type: S3
-    config:
-      bucket: "$MonMinioBucket"
-      endpoint: "$MonMinioEndpoint"
-      access_key: "$MonMinioUser"
-      secret_key: "$MonMinioPass"
-      insecure: true
-"@
-    Set-Content -Path $ObjstoreSecretPath -Value $ObjstoreSecretContent -Encoding UTF8
-
-    $PromValuesPath = Join-Path $MonitoringManifestsDir "prom-values.yaml"
-    $PromValuesContent = @"
-nodeExporter:
-  enabled: false
-
-grafana:
-  adminPassword: "$GrafanaPass"
-
-prometheus:
-  prometheusSpec:
-    replicas: $PromReplicas
-    retention: $PromRetention
-    replicaExternalLabelName: "replica"
-    prometheusExternalLabelName: "cluster"
-    externalLabels:
-      cluster: "$KubeContext"
-    serviceMonitorNamespaceSelector: {}
-    resources:
-      requests:
-        cpu: "$PromCpuReq"
-        memory: "$PromMemReq"
-      limits:
-        cpu: "$PromCpuLim"
-        memory: "$PromMemLim"
-    thanos:
-      objectStorageConfig:
-        existingSecret:
-          name: thanos-objstore-config
-          key: objstore.yml
-  thanosService:
-    enabled: true
-  thanosServiceMonitor:
-    enabled: true
-"@
-    Set-Content -Path $PromValuesPath -Value $PromValuesContent -Encoding UTF8
-
-    $ThanosValuesPath = Join-Path $MonitoringManifestsDir "thanos-values.yaml"
-    $ThanosValuesContent = @"
-global:
-  security:
-    allowInsecureImages: true
-
-image:
-  registry: $ThanosRegistry
-  repository: $ThanosRepo
-  tag: $ThanosTag
-
-existingObjstoreSecret: "thanos-objstore-config"
-
-query:
-  enabled: true
-  dnsDiscovery:
-    enabled: true
-    sidecarsService: "$MonReleaseProm-kube-prometheus-thanos-discovery"
-    sidecarsNamespace: "$MonNs"
-  resources:
-    requests:
-      memory: "$ThanosQMemReq"
-    limits:
-      memory: "$ThanosQMemLim"
-
-queryFrontend:
-  enabled: false
-
-storegateway:
-  enabled: true
-  persistence:
-    enabled: $ThanosStorePersist
-  resources:
-    requests:
-      memory: "$ThanosSMemReq"
-    limits:
-      memory: "$ThanosSMemLim"
-
-compactor:
-  enabled: true
-  retentionResolutionRaw: 30d
-  retentionResolution5m: 90d
-  retentionResolution1h: 1y
-  persistence:
-    enabled: $ThanosCompPersist
-  resources:
-    requests:
-      memory: "$ThanosCMemReq"
-    limits:
-      memory: "$ThanosCMemLim"
-"@
-    Set-Content -Path $ThanosValuesPath -Value $ThanosValuesContent -Encoding UTF8
-
-    $IngressPath = Join-Path $MonitoringManifestsDir "monitoring-ingress.yaml"
-    $IngressContent = @"
-apiVersion: networking.k8s.io/v1
-kind: Ingress
-metadata:
-  name: monitoring-ingress
-  namespace: $MonNs
-  annotations:
-    nginx.ingress.kubernetes.io/proxy-body-size: "50m"
-spec:
-  ingressClassName: nginx
-  rules:
-    - host: $HostThanos
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: $MonReleaseThanos-query
-                port:
-                  number: 9090
-    - host: $HostGrafana
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: $MonReleaseProm-grafana
-                port:
-                  number: 80
-"@
-    Set-Content -Path $IngressPath -Value $IngressContent -Encoding UTF8
-    Write-Log "[OK] Monitoring YAML manifests generated in $MonitoringManifestsDir." -ForegroundColor Green
-
-    kubectl apply -f $ObjstoreSecretPath | Out-Null
-
-    helm repo add prometheus-community https://prometheus-community.github.io/helm-charts --force-update | Out-Null
-    helm repo add bitnami https://charts.bitnami.com/bitnami --force-update | Out-Null
-    helm repo update | Out-Null
-
-    if (-not (Assert-KubeApiHealthy)) {
-        Write-Log "[ERROR] Kubernetes API server tidak merespons sebelum deploy kube-prom." -ForegroundColor Red
-        exit 1
-    }
-
-    # Auto-clean CRD monitoring.coreos.com yang tersangkut Terminating
-    $patchFile = "$env:TEMP\crd-finalizer-patch.json"
-    '{"metadata":{"finalizers":[]}}' | Set-Content -Path $patchFile -Encoding ascii
-
-    $crdNames = kubectl get crd -o name --request-timeout=10s 2>$null | Where-Object { $_ -match "monitoring\.coreos\.com" }
-    $cleanedAny = $false
-    foreach ($crd in $crdNames) {
-        $c = $crd -replace '^customresourcedefinition\.apiextensions\.k8s\.io/', ''
-        $delTs = kubectl get crd $c -o jsonpath="{.metadata.deletionTimestamp}" --request-timeout=10s 2>$null
-        if (-not [string]::IsNullOrWhiteSpace($delTs)) {
-            $cleanedAny = $true
-            Write-Log "[FIX] CRD '$c' tersangkut Terminating, melepas finalizer..." -ForegroundColor Yellow
-            $null = cmd /c "kubectl patch crd $c --patch-file `"$patchFile`" --type=merge --request-timeout=10s 2>nul"
-            $null = cmd /c "kubectl delete crd $c --force --grace-period=0 --wait=false --ignore-not-found=true --request-timeout=10s 2>nul"
-        }
-    }
-    Remove-Item $patchFile -ErrorAction SilentlyContinue
-
-    if ($cleanedAny) {
-        Write-Log "Menunggu CRD Terminating benar-benar hilang..." -ForegroundColor DarkGray
-        for ($w = 1; $w -le 15; $w++) {
-            $stillStuck = kubectl get crd -o name --request-timeout=5s 2>$null | Where-Object {
-                $name = $_ -replace '^customresourcedefinition\.apiextensions\.k8s\.io/', ''
-                $name -match "monitoring\.coreos\.com" -and (kubectl get crd $name -o jsonpath="{.metadata.deletionTimestamp}" --request-timeout=5s 2>$null)
-            }
-            if (-not $stillStuck) { break }
-            Start-Sleep -Seconds 1
-        }
-    }
-
     Write-Log "Deploying Kube-Prometheus Stack..." -ForegroundColor Cyan
     helm upgrade --install $MonReleaseProm prometheus-community/kube-prometheus-stack `
         --namespace $MonNs `
-        -f $PromValuesPath `
+        -f $PromValuesTemp `
         --wait --timeout 10m --skip-schema-validation
+    Remove-Item $PromValuesTemp -ErrorAction SilentlyContinue
     if ($LASTEXITCODE -ne 0) {
-        Write-Log "[ERROR] Deploy $MonReleaseProm gagal atau timeout. Periksa pod di namespace $MonNs." -ForegroundColor Red
+        Write-Log "[ERROR] Deployment of $MonReleaseProm failed or timed out. Check the pods in the $MonNs namespace." -ForegroundColor Red
         exit 1
     }
 
-    if (-not (Assert-KubeApiHealthy)) {
-        Write-Log "[ERROR] Kubernetes API server tidak merespons sebelum deploy Thanos." -ForegroundColor Red
-        exit 1
+    # 3. Thanos Values
+    $ThanosValuesTemp = "$env:TEMP\thanos-values-rendered.yaml"
+    Render-YamlTemplate -TemplatePath (Join-Path $ProjectRoot "k8s\monitoring\thanos-values.yaml") -OutFile $ThanosValuesTemp -Tokens @{
+        "__THANOS_REGISTRY__"      = $ThanosRegistry
+        "__THANOS_REPO__"          = $ThanosRepo
+        "__THANOS_TAG__"           = $ThanosTag
+        "__PROM_RELEASE__"         = $MonReleaseProm
+        "__MON_NS__"               = $MonNs
+        "__THANOS_Q_MEM_REQ__"     = $ThanosQMemReq
+        "__THANOS_Q_MEM_LIM__"     = $ThanosQMemLim
+        "__THANOS_STORE_PERSIST__" = $ThanosStorePersist
+        "__THANOS_S_MEM_REQ__"     = $ThanosSMemReq
+        "__THANOS_S_MEM_LIM__"     = $ThanosSMemLim
+        "__THANOS_COMP_PERSIST__"  = $ThanosCompPersist
+        "__THANOS_C_MEM_REQ__"     = $ThanosCMemReq
+        "__THANOS_C_MEM_LIM__"     = $ThanosCMemLim
     }
-
     Write-Log "Deploying Thanos ($ThanosRegistry/$ThanosRepo`:$ThanosTag)..." -ForegroundColor Cyan
     helm upgrade --install $MonReleaseThanos bitnami/thanos `
         --namespace $MonNs `
-        -f $ThanosValuesPath `
+        -f $ThanosValuesTemp `
         --wait --timeout 15m
+    Remove-Item $ThanosValuesTemp -ErrorAction SilentlyContinue
     if ($LASTEXITCODE -ne 0) {
-        Write-Log "[ERROR] Deploy $MonReleaseThanos gagal atau timeout." -ForegroundColor Red
+        Write-Log "[ERROR] Deployment of $MonReleaseThanos failed or timed out." -ForegroundColor Red
         exit 1
     }
-
     kubectl delete pod -l app.kubernetes.io/component=storegateway -n $MonNs --ignore-not-found | Out-Null
-    kubectl apply -f $IngressPath | Out-Null
+
+    # 4. Apply centralized Ingress (if present)
+    $CentralIngressPath = Join-Path $ProjectRoot "k8s\ingress\nginx-ingress.yaml"
+    if (Test-Path $CentralIngressPath) {
+        kubectl apply -f $CentralIngressPath | Out-Null
+    }
 
     Write-Log "[OK] Observability stack deployed in namespace '$MonNs'." -ForegroundColor Green
 } else {
-    Write-Log "[SKIP] Skipping Observability Stack (gunakan -WithMonitoring untuk mengaktifkan)." -ForegroundColor Yellow
+    Write-Log "[SKIP] Skipping Observability Stack (use -WithMonitoring to enable)." -ForegroundColor Yellow
 }
 
+
 # ==============================================================================
-# PHASE 10: WINDOWS HOSTS CONFIGURATION & FINAL SUMMARY
+# PHASE 11 : WINDOWS HOSTS CONFIGURATION & FINAL SUMMARY
 # ==============================================================================
-Write-Phase "PHASE 9: WINDOWS HOSTS CONFIGURATION & ACCESS SUMMARY"
+Write-Phase "PHASE 11 : WINDOWS HOSTS CONFIGURATION & ACCESS SUMMARY"
 
 $HostsFile    = "C:\Windows\System32\drivers\etc\hosts"
 $LocalDomains = @($HostArgoCD, $HostPgAdmin, $HostAppDev)
@@ -1348,23 +1068,22 @@ if ($MissingDomains.Count -gt 0) {
 Write-Host "`n==================================================================" -ForegroundColor Green
 Write-Host " [OK] DONE! ALL SELECTED COMPONENTS INSTALLED!" -ForegroundColor Green
 Write-Host "==================================================================" -ForegroundColor Green
-Write-Log " - Ollama (Host)   : http://host.docker.internal:11434 (Container: ollama-llm)"
-Write-Log " - Argo CD         : http://$HostArgoCD (User: admin, Pass: $ArgoPass | NS: argocd)" -ForegroundColor Green
-Write-Log " - PGAdmin         : http://$HostPgAdmin (User: $PgAdminEmail, Pass: $PgAdminPass | NS: $MonNs)"
-Write-Log " - App (Dev)       : http://$HostAppDev"
+Write-Log " - Ollama (Host)           : http://host.docker.internal:11434 (Container: ollama-llm)"
+Write-Log " - Argo CD                 : http://$HostArgoCD (User: admin, Pass: $ArgoPass | NS: argocd)" -ForegroundColor Green
+Write-Log " - PGAdmin                 : http://$HostPgAdmin (User: $PgAdminEmail, Pass: $PgAdminPass | NS: $MonNs)"
 if (-not $AiOnly) {
-    Write-Log " - Jenkins         : http://$HostJenkins (atau http://localhost:8080)"
-    Write-Log "   Credentials     : $jenkinsInitPass" -ForegroundColor Green
-    Write-Log " - Nexus 3         : http://$HostNexus (User: admin, Pass: $NexusPass)" -ForegroundColor Green
-    Write-Log " - SonarQube       : http://$HostSonarQube (User: admin, Pass: $SonarPass)" -ForegroundColor Green
-    Write-Log " - HashiCorp Vault : http://$HostVault (Token: $vaultRootToken | NS: $MinioNs)" -ForegroundColor Green
-    Write-Log " - PostgreSQL      : localhost:5432 (User: postgres, Pass: $PgPass)"
-    Write-Log " - App (Stg/Prod)  : http://$HostAppStaging | http://$HostAppProd"
+    Write-Log " - Jenkins             : http://$HostJenkins (atau http://localhost:8080)"
+    Write-Log "   Credentials         : $jenkinsInitPass" -ForegroundColor Green
+    Write-Log " - Nexus 3             : http://$HostNexus (User: admin, Pass: $NexusPass)" -ForegroundColor Green
+    Write-Log " - SonarQube           : http://$HostSonarQube (User: admin, Pass: $SonarPass)" -ForegroundColor Green
+    Write-Log " - HashiCorp Vault     : http://$HostVault (Token: $vaultRootToken | NS: $MinioNs)" -ForegroundColor Green
+    Write-Log " - PostgreSQL          : localhost:5432 (User: postgres, Pass: $PgPass)"
+    Write-Log " - App (Dev/Stg/Prod)  : http://$HostAppDev | http://$HostAppStaging | http://$HostAppProd"
 }
 if ($WithMonitoring) {
-    Write-Log " - Thanos Query UI : http://$HostThanos" -ForegroundColor Cyan
-    Write-Log " - Grafana UI      : http://$HostGrafana (User: admin | Pass: $GrafanaPass)" -ForegroundColor Cyan
-    Write-Log " - MinIO (S3)      : http://$HostMinio (User: $MonMinioUser | Pass: $MonMinioPass | NS: $MinioNs)" -ForegroundColor Cyan
-    Write-Log " - Grafana Prom DS : http://$MonReleaseThanos-query.$MonNs.svc.cluster.local:9090" -ForegroundColor DarkCyan
+    Write-Log " - Thanos Query UI     : http://$HostThanos" -ForegroundColor Cyan
+    Write-Log " - Grafana UI          : http://$HostGrafana (User: admin | Pass: $GrafanaPass)" -ForegroundColor Cyan
+    Write-Log " - MinIO (S3)          : http://$HostMinio (User: $MonMinioUser | Pass: $MonMinioPass | NS: $MinioNs)" -ForegroundColor Cyan
+    Write-Log " - Grafana Prom DS     : http://$MonReleaseThanos-query.$MonNs.svc.cluster.local:9090" -ForegroundColor DarkCyan
 }
 Write-Host "==================================================================" -ForegroundColor Green

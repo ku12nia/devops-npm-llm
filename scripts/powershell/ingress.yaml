@@ -1,0 +1,232 @@
+---
+#### 1. `k8s/argocd/argocd-values.yaml` (Statis, langsung copas)
+configs:
+  params:
+    server.insecure: true
+
+dex:
+  enabled: false
+
+notifications:
+  enabled: false
+
+applicationSet:
+  enabled: false
+
+controller:
+  resources:
+    requests:
+      memory: "256Mi"
+    limits:
+      memory: "512Mi"
+
+server:
+  resources:
+    requests:
+      memory: "128Mi"
+    limits:
+      memory: "256Mi"
+
+repoServer:
+  resources:
+    requests:
+      memory: "128Mi"
+    limits:
+      memory: "256Mi"
+
+---
+#### 2. `k8s/minio/minio-stack.yaml`
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: __MINIO_RELEASE__
+  namespace: __MINIO_NS__
+spec:
+  selector:
+    matchLabels:
+      app: __MINIO_RELEASE__
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: __MINIO_RELEASE__
+    spec:
+      containers:
+        - name: minio
+          image: __MINIO_IMG__
+          args:
+            - server
+            - /data
+            - --console-address
+            - ":9001"
+          env:
+            - name: MINIO_ROOT_USER
+              value: "__MINIO_USER__"
+            - name: MINIO_ROOT_PASSWORD
+              value: "__MINIO_PASS__"
+            - name: MINIO_BROWSER_REDIRECT_URL
+              value: "http://__HOST_MINIO__"
+          ports:
+            - containerPort: 9000
+              name: api
+            - containerPort: 9001
+              name: console
+          resources:
+            requests:
+              memory: "__MINIO_MEM_REQ__"
+            limits:
+              memory: "__MINIO_MEM_LIM__"
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: __MINIO_RELEASE__
+  namespace: __MINIO_NS__
+spec:
+  selector:
+    app: __MINIO_RELEASE__
+  ports:
+    - name: api
+      port: 9000
+      targetPort: 9000
+    - name: console
+      port: 9001
+      targetPort: 9001
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: minio-create-bucket
+  namespace: __MINIO_NS__
+spec:
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: mc
+          image: __MINIO_CLI_IMG__
+          env:
+            - name: AWS_ACCESS_KEY_ID
+              value: "__MINIO_USER__"
+            - name: AWS_SECRET_ACCESS_KEY
+              value: "__MINIO_PASS__"
+            - name: AWS_DEFAULT_REGION
+              value: "us-east-1"
+          command:
+            - /bin/sh
+            - -c
+            - |
+              until aws --endpoint-url http://__MINIO_RELEASE__:9000 s3 ls; do sleep 2; done;
+              aws --endpoint-url http://__MINIO_RELEASE__:9000 s3 mb s3://__MINIO_BUCKET__ || true;
+
+---
+#### 3. `k8s/monitoring/thanos-objstore-secret.yaml`
+apiVersion: v1
+kind: Secret
+metadata:
+  name: thanos-objstore-config
+  namespace: __MON_NS__
+type: Opaque
+stringData:
+  objstore.yml: |
+    type: S3
+    config:
+      bucket: "__MINIO_BUCKET__"
+      endpoint: "__MINIO_ENDPOINT__"
+      access_key: "__MINIO_USER__"
+      secret_key: "__MINIO_PASS__"
+      insecure: true
+
+---
+#### 4. `k8s/monitoring/prom-values.yaml`
+nodeExporter:
+  enabled: false
+
+grafana:
+  adminPassword: "__GRAFANA_PASS__"
+
+prometheus:
+  prometheusSpec:
+    replicas: __PROM_REPLICAS__
+    retention: __PROM_RETENTION__
+    replicaExternalLabelName: "replica"
+    prometheusExternalLabelName: "cluster"
+    externalLabels:
+      cluster: "__KUBE_CONTEXT__"
+    serviceMonitorNamespaceSelector: {}
+    resources:
+      requests:
+        cpu: "__PROM_CPU_REQ__"
+        memory: "__PROM_MEM_REQ__"
+      limits:
+        cpu: "__PROM_CPU_LIM__"
+        memory: "__PROM_MEM_LIM__"
+    thanos:
+      objectStorageConfig:
+        existingSecret:
+          name: thanos-objstore-config
+          key: objstore.yml
+  thanosService:
+    enabled: true
+  thanosServiceMonitor:
+    enabled: true
+
+---
+#### 5. `k8s/monitoring/thanos-values.yaml`
+global:
+  security:
+    allowInsecureImages: true
+
+image:
+  registry: __THANOS_REGISTRY__
+  repository: __THANOS_REPO__
+  tag: __THANOS_TAG__
+
+existingObjstoreSecret: "thanos-objstore-config"
+
+query:
+  enabled: true
+  dnsDiscovery:
+    enabled: true
+    sidecarsService: "__PROM_RELEASE__-kube-prometheus-thanos-discovery"
+    sidecarsNamespace: "__MON_NS__"
+  resources:
+    requests:
+      memory: "__THANOS_Q_MEM_REQ__"
+    limits:
+      memory: "__THANOS_Q_MEM_LIM__"
+
+queryFrontend:
+  enabled: false
+
+storegateway:
+  enabled: true
+  persistence:
+    enabled: __THANOS_STORE_PERSIST__
+  resources:
+    requests:
+      memory: "__THANOS_S_MEM_REQ__"
+    limits:
+      memory: "__THANOS_S_MEM_LIM__"
+
+compactor:
+  enabled: true
+  retentionResolutionRaw: 30d
+  retentionResolution5m: 90d
+  retentionResolution1h: 1y
+  persistence:
+    enabled: __THANOS_COMP_PERSIST__
+  resources:
+    requests:
+      memory: "__THANOS_C_MEM_REQ__"
+    limits:
+      memory: "__THANOS_C_MEM_LIM__"
+
+---

@@ -204,14 +204,15 @@ async function callOllama(messages, includeTools = true) {
       messages,
       ...(includeTools ? { tools: sreTools } : {}),
       options: {
-        num_ctx: 4096,       // Jaga agar tetap muat di VRAM 6GB
-        num_predict: 512,
-        temperature: 0.2,    // Lebih deterministik untuk analisis SRE
+        num_ctx: 2048,       // Turunkan dari 4096 ke 2048 agar KV cache ringan di 6GB VRAM
+        num_predict: 384,    // Cukup untuk jawaban SRE + RCA singkat tanpa bertele-tele
+        num_gpu: 99,         // Paksa semua layer masuk ke GPU
+        temperature: 0.2,    // Deterministik untuk analisis SRE & tool calling
         repeat_penalty: 1.15,
       },
       stream: false,
       think: false,
-      keep_alive: '5m',      // Lepas VRAM setelah 5 menit idle
+      keep_alive: '2m',      // Lepas VRAM setelah 2 menit idle
     }),
   });
 
