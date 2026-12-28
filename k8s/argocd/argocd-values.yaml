@@ -1,4 +1,8 @@
-﻿configs:
+﻿crds:
+  install: true
+  keep: true
+
+configs:
   params:
     server.insecure: true
 

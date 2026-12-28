@@ -348,10 +348,15 @@ $gpuMode   = "cpu"
 $gpuName   = "None"
 $gpuVramMb = 0
 
-if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
-    $smiOut = nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits 2>$null | Select-Object -First 1
-    if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($smiOut)) {
-        $parts = $smiOut -split ","
+$nvidiaSmi = (Get-Command nvidia-smi -ErrorAction SilentlyContinue).Source
+if (-not $nvidiaSmi -and (Test-Path "C:\Windows\System32\nvidia-smi.exe")) {
+    $nvidiaSmi = "C:\Windows\System32\nvidia-smi.exe"
+}
+
+if ($nvidiaSmi) {
+    $smiOut = (& $nvidiaSmi --query-gpu=name,memory.total --format=csv,noheader,nounits 2>$null | Select-Object -First 1)
+    if (-not [string]::IsNullOrWhiteSpace($smiOut) -and $smiOut -match ",") {
+        $parts     = $smiOut -split ","
         $gpuName   = $parts[0].Trim()
         $gpuVramMb = [int]($parts[1].Trim())
         $gpuMode   = if ($gpuVramMb -le 6500) { "gpu-low-vram" } else { "gpu-high-vram" }
@@ -402,7 +407,7 @@ $ollamaExists  = docker ps -a --filter "name=^/ollama-llm$" --format "{{.Names}}
 $needsRecreate = $false
 
 if ($ollamaExists) {
-    $envCheck = docker inspect ollama-llm --format "{{range .Config.Env}}{{println .}}{{end}}" 2>$null
+    $envCheck = (docker inspect ollama-llm --format "{{range .Config.Env}}{{println .}}{{end}}" 2>$null) | Out-String
     if ($envCheck -notmatch [regex]::Escape($expectedEnv)) {
         Write-Log "Profil container ollama-llm berubah (target: $gpuMode). Recreate..." -ForegroundColor Yellow
         docker rm -f ollama-llm | Out-Null
@@ -528,7 +533,7 @@ if (-not $AiOnly) {
 
 
 # ==============================================================================
-# PHASE 4 : KUBERNETES VALIDATION, HELM REPOS, INGRESS-NGINX, BRIDGE & METRICS
+# PHASE 4 : KUBERNETES VALIDATION, HELM REPOS, INGRESS-NGINX & METRICS-SERVER
 # ==============================================================================
 Write-Phase "PHASE 4 : KUBERNETES VALIDATION, INGRESS-NGINX & METRICS-SERVER"
 
@@ -565,80 +570,13 @@ helm upgrade --install ingress-nginx ingress-nginx/ingress-nginx `
     --wait --timeout 5m
 Write-Log "[OK] Ingress-Nginx Controller ready in namespace 'ingress-nginx'." -ForegroundColor Green
 
-if (-not $AiOnly) {
-    $DockerHostIp = (Resolve-DnsName -Name "host.docker.internal" -Type A -ErrorAction SilentlyContinue | Select-Object -First 1).IPAddress
-    if ([string]::IsNullOrWhiteSpace($DockerHostIp)) { $DockerHostIp = "192.168.65.254" }
-
-    $composeServices = @(
-        @{ Name = "ext-jenkins";   Host = $HostJenkins;   Port = 8080 },
-        @{ Name = "ext-nexus";     Host = $HostNexus;     Port = 8082 },
-        @{ Name = "ext-sonarqube"; Host = $HostSonarQube; Port = 9002 }
-    )
-
-    $yamlParts    = @()
-    $ingressRules = @()
-    foreach ($svc in $composeServices) {
-        $yamlParts += @"
-apiVersion: v1
-kind: Service
-metadata:
-  name: $($svc.Name)
-  namespace: ingress-nginx
-spec:
-  ports:
-    - name: http
-      port: $($svc.Port)
-      targetPort: $($svc.Port)
----
-apiVersion: v1
-kind: Endpoints
-metadata:
-  name: $($svc.Name)
-  namespace: ingress-nginx
-subsets:
-  - addresses:
-      - ip: $DockerHostIp
-    ports:
-      - name: http
-        port: $($svc.Port)
----
-"@
-        $ingressRules += @"
-    - host: $($svc.Host)
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: $($svc.Name)
-                port:
-                  number: $($svc.Port)
-"@
-    }
-
-    $ComposeIngressDir = Join-Path $ProjectRoot "k8s\ingress"
-    New-Item -ItemType Directory -Path $ComposeIngressDir -Force | Out-Null
-    $ComposeBridgePath = Join-Path $ComposeIngressDir "docker-compose-ingress.yaml"
-
-    $finalYaml = ($yamlParts -join "`n") + @"
-apiVersion: networking.k8s.io/v1
-kind: Ingress
-metadata:
-  name: docker-compose-ingress
-  namespace: ingress-nginx
-  annotations:
-    nginx.ingress.kubernetes.io/proxy-body-size: "0"
-    nginx.ingress.kubernetes.io/proxy-read-timeout: "600"
-    nginx.ingress.kubernetes.io/proxy-send-timeout: "600"
-spec:
-  ingressClassName: nginx
-  rules:
-$($ingressRules -join "`n")
-"@
-    Set-Content -Path $ComposeBridgePath -Value $finalYaml -Encoding UTF8
-    kubectl apply -f $ComposeBridgePath | Out-Null
-    Write-Log "[OK] Docker Compose Ingress applied ($HostJenkins, $HostNexus, $HostSonarQube -> $DockerHostIp)." -ForegroundColor Green
+# Apply semua Ingress terpusat (ArgoCD, MinIO, PGAdmin, Vault, Monitoring, & Bridge Jenkins/Nexus/SonarQube)
+$CentralIngressPath = Join-Path $ProjectRoot "k8s\ingress\nginx-ingress.yaml"
+if (Test-Path $CentralIngressPath) {
+    kubectl apply -f $CentralIngressPath | Out-Null
+    Write-Log "[OK] Centralized Ingress (nginx-ingress.yaml) applied." -ForegroundColor Green
+} else {
+    Write-Log "[WARN] File tidak ditemukan: $CentralIngressPath" -ForegroundColor Yellow
 }
 
 Write-Log "Deploying & patching Metrics-Server for HPA and resource metrics..." -ForegroundColor Cyan
@@ -679,8 +617,19 @@ Write-Log "Deploying Argo CD via Helm into namespace 'argocd'..." -ForegroundCol
 helm upgrade --install argocd argo/argo-cd `
     --namespace argocd `
     --create-namespace `
+    --set crds.install=true `
     -f $ArgoValuesPath `
     --wait --timeout 10m
+
+# Pastikan CRD applications.argoproj.io benar-benar terpasang
+$null = cmd /c "kubectl get crd applications.argoproj.io 2>nul"
+if ($LASTEXITCODE -ne 0) {
+    Write-Log "[FIX] CRD 'applications.argoproj.io' tidak ditemukan. Installing ArgoCD CRDs..." -ForegroundColor Yellow
+    kubectl apply --server-side -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/crds/application-crd.yaml
+    kubectl apply --server-side -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/crds/appproject-crd.yaml
+    kubectl apply --server-side -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/crds/applicationset-crd.yaml
+    Start-Sleep -Seconds 3
+}
 
 $bcryptOutput = kubectl exec -n argocd deploy/argocd-server -- argocd account bcrypt --password $ArgoPass
 $bcryptHash   = ($bcryptOutput | Select-Object -Last 1).Trim()
@@ -701,9 +650,14 @@ kubectl rollout status deploy/argocd-server -n argocd --timeout=120s
 
 $AppManifest = Join-Path $ProjectRoot "k8s\argocd\application.yaml"
 if (Test-Path $AppManifest) {
-    Write-Log "Registering ArgoCD Applications from $AppManifest." -ForegroundColor Cyan
-    kubectl apply -f $AppManifest | Out-Null
-    Write-Log "[OK] ArgoCD Applications registered (auto-sync enabled)." -ForegroundColor Green
+    Write-Log "Registering ArgoCD Applications from $AppManifest..." -ForegroundColor Cyan
+    kubectl apply -f $AppManifest
+    if ($LASTEXITCODE -eq 0) {
+        Write-Log "[OK] ArgoCD Applications registered (auto-sync enabled)." -ForegroundColor Green
+    } else {
+        Write-Log "[ERROR] Gagal mendaftarkan ArgoCD Applications dari $AppManifest." -ForegroundColor Red
+        exit 1
+    }
 } else {
     Write-Log "[WARN] Manifest not found at $AppManifest; skipping application registration." -ForegroundColor Yellow
 }
@@ -1027,6 +981,13 @@ if ($WithMonitoring) {
     $CentralIngressPath = Join-Path $ProjectRoot "k8s\ingress\nginx-ingress.yaml"
     if (Test-Path $CentralIngressPath) {
         kubectl apply -f $CentralIngressPath | Out-Null
+    }
+
+    # 5. Enable ServiceMonitor di ArgoCD (karena Prometheus/Thanos CRDs sudah ada)
+    $null = cmd /c "kubectl get application node-app-dev -n argocd 2>nul"
+    if ($LASTEXITCODE -eq 0) {
+        kubectl patch application node-app-dev -n argocd --type merge -p '{"spec":{"source":{"helm":{"parameters":[{"name":"monitoring.enabled","value":"true"}]}}}}' | Out-Null
+        Write-Log "[OK] ArgoCD node-app-dev patched: monitoring.enabled=true" -ForegroundColor Green
     }
 
     Write-Log "[OK] Observability stack deployed in namespace '$MonNs'." -ForegroundColor Green

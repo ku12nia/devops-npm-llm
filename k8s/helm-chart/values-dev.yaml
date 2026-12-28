@@ -55,7 +55,7 @@ rbac:
 # 6. Observability: Prometheus & Thanos
 # ==========================================
 monitoring:
-  enabled: true
+  enabled: false
 
 # ==========================================
 # 7. Compute Resources (RAM & CPU untuk LLM)
