@@ -610,6 +610,19 @@ Setelah semua Ingress dipindah ke `k8s/ingress/nginx-ingress.yaml` (atau di-hand
 
 *Verifikasi:* Setelah merapikan file, jalankan `kubectl apply -f k8s/ingress/nginx-ingress.yaml` lalu `kubectl get ingress -A`. Semua domain (`argocd.local`, `minio.local`, `pgadmin.local`, dll.) harus tetap muncul dengan kolom `ADDRESS` terisi.
 
+
+# Stop Jenkins, SonarQube, Nexus saja (PostgreSQL & Ollama tetap nyala)
+docker compose -f config\docker-compose.yml --env-file .env -p npm-cicd-local stop jenkins sonarqube nexus
+
+
+docker exec ollama-llm ollama pull qwen3:4b
+
+Invoke-RestMethod -Uri "http://node-app-dev.local/ask" -Method Post -ContentType "application/json" `
+  -Body '{"prompt":"Cek status pods di namespace dev-apps","bypass_cache":true}' | Format-List
+
+Invoke-RestMethod -Uri "http://node-app-dev.local/ask" -Method Post -ContentType "application/json" `
+  -Body '{"prompt":"/rca kenapa node-app-hpa degraded di dev-apps?","mode":"deep","bypass_cache":true}' | Format-List
+
 ```
 
 ---

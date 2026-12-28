@@ -22,7 +22,8 @@ const httpRequestsTotal = new client.Counter({
 const aiInferenceDuration = new client.Histogram({
   name: 'node_app_ai_inference_duration_seconds',
   help: 'Durasi generasi jawaban LLM lokal dalam detik',
-  buckets: [0.5, 1, 2, 5, 10, 20, 30, 60],
+  labelNames: ['mode', 'model'],
+  buckets: [0.5, 1, 2, 5, 10, 20, 30, 60, 120],
   registers: [register],
 });
 
@@ -191,28 +192,72 @@ async function executeSreTool(name, args = {}) {
   }
 }
 
-// --- 5. Konfigurasi Ollama (GPU RTX 4050 6GB Optimized) ---
+// --- 5. Konfigurasi Hybrid Ollama (Fast vs Deep) ---
 const OLLAMA_URL = process.env.OLLAMA_URL || 'http://host.docker.internal:11434/api/chat';
-const LLM_MODEL = process.env.LLM_MODEL || 'qwen3:8b';
+const LLM_MODEL_FAST = process.env.LLM_MODEL_FAST || 'qwen3:4b';
+const LLM_MODEL_DEEP = process.env.LLM_MODEL_DEEP || 'qwen3:8b';
+const DEFAULT_MODE = process.env.LLM_DEFAULT_MODE || 'fast';
 
-async function callOllama(messages, includeTools = true) {
+const LLM_PROFILES = {
+  fast: {
+    model: LLM_MODEL_FAST,
+    think: false,
+    keep_alive: '10m',
+    options: {
+      num_ctx: 4096,     // Lega di 6GB VRAM untuk qwen3:4b (100% GPU)
+      num_predict: 384,
+      num_gpu: 99,
+      temperature: 0.2,
+      repeat_penalty: 1.15,
+    },
+  },
+  deep: {
+    model: LLM_MODEL_DEEP,
+    think: false,        // Ubah ke true jika butuh reasoning panjang di Telegram
+    keep_alive: '5m',
+    options: {
+      num_ctx: 2048,     // Dikunci 2048 agar qwen3:8b tetap muat di 6GB VRAM
+      num_predict: 768,
+      num_gpu: 99,
+      temperature: 0.2,
+      repeat_penalty: 1.15,
+    },
+  },
+};
+
+function resolveMode(prompt, requestedMode) {
+  if (requestedMode === 'fast' || requestedMode === 'deep') {
+    return requestedMode;
+  }
+  const deepKeywords = [
+    '/rca',
+    'deep',
+    'analisis mendalam',
+    'analisa mendalam',
+    'akar masalah',
+    'postmortem',
+    'kenapa degraded',
+    'investigate',
+  ];
+  const lower = prompt.toLowerCase();
+  if (deepKeywords.some((kw) => lower.includes(kw))) {
+    return 'deep';
+  }
+  return DEFAULT_MODE === 'deep' ? 'deep' : 'fast';
+}
+
+async function callOllama(messages, profile, includeTools = true) {
   const response = await fetch(OLLAMA_URL, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      model: LLM_MODEL,
+      model: profile.model,
       messages,
       ...(includeTools ? { tools: sreTools } : {}),
-      options: {
-        num_ctx: 2048,       // Turunkan dari 4096 ke 2048 agar KV cache ringan di 6GB VRAM
-        num_predict: 384,    // Cukup untuk jawaban SRE + RCA singkat tanpa bertele-tele
-        num_gpu: 99,         // Paksa semua layer masuk ke GPU
-        temperature: 0.2,    // Deterministik untuk analisis SRE & tool calling
-        repeat_penalty: 1.15,
-      },
+      options: profile.options,
       stream: false,
-      think: false,
-      keep_alive: '2m',      // Lepas VRAM setelah 2 menit idle
+      think: profile.think,
+      keep_alive: profile.keep_alive,
     }),
   });
 
@@ -229,8 +274,10 @@ app.post('/ask', async (req, res) => {
     ? req.body.prompt.trim()
     : 'Cek status semua pod di namespace dev-apps.';
 
+  const mode = resolveMode(prompt, req.body?.mode);
+  const profile = LLM_PROFILES[mode];
   const bypassCache = Boolean(req.body?.bypass_cache);
-  const cacheKey = prompt.toLowerCase();
+  const cacheKey = `${mode}:${prompt.toLowerCase()}`;
 
   if (!bypassCache) {
     const cached = getCachedAnswer(cacheKey);
@@ -239,7 +286,7 @@ app.post('/ask', async (req, res) => {
     }
   }
 
-  const endTimer = aiInferenceDuration.startTimer();
+  const endTimer = aiInferenceDuration.startTimer({ mode, model: profile.model });
   const usedTools = [];
 
   try {
@@ -253,11 +300,11 @@ app.post('/ask', async (req, res) => {
       { role: 'user', content: prompt },
     ];
 
-    // Step 1: Kirim prompt + daftar tool ke Ollama
-    let data = await callOllama(messages, true);
+    // Step 1: Tool-calling selalu pakai profile.fast biar pemilihan tool instan & hemat VRAM
+    let data = await callOllama(messages, LLM_PROFILES.fast, true);
     let assistantMessage = data.message;
 
-    // Step 2: Jika LLM memutuskan memanggil tool (maks 1 putaran agar ringan)
+    // Step 2: Jika LLM memutuskan memanggil tool
     if (assistantMessage?.tool_calls?.length > 0) {
       messages.push(assistantMessage);
 
@@ -273,14 +320,15 @@ app.post('/ask', async (req, res) => {
         });
       }
 
-      // Step 3: Kirim hasil observasi K8s balik ke Ollama TANPA tools untuk dirangkum
-      data = await callOllama(messages, false);
+      // Step 3: Rangkuman akhir pakai profile yang dipilih (fast = qwen3:4b, deep = qwen3:8b)
+      data = await callOllama(messages, profile, false);
       assistantMessage = data.message;
     }
 
     const durationSec = endTimer();
     const payload = {
-      model: LLM_MODEL,
+      mode,
+      model: profile.model,
       duration_seconds: Number(durationSec.toFixed(2)),
       cached: false,
       tools_used: usedTools,
@@ -304,5 +352,6 @@ app.get('/metrics', async (req, res) => {
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
   console.log(`SRE Co-Pilot berjalan di port ${PORT}`);
-  console.log(`Ollama endpoint: ${OLLAMA_URL} | Model: ${LLM_MODEL}`);
+  console.log(`Ollama endpoint: ${OLLAMA_URL}`);
+  console.log(`Hybrid Mode -> fast: ${LLM_MODEL_FAST} | deep: ${LLM_MODEL_DEEP} | default: ${DEFAULT_MODE}`);
 });

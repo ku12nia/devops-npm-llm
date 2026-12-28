@@ -381,7 +381,8 @@ if ($gpuMode -eq "gpu-low-vram") {
         "-e", "OLLAMA_FLASH_ATTENTION=1",
         "-e", "OLLAMA_KV_CACHE_TYPE=q8_0",
         "-e", "OLLAMA_MAX_LOADED_MODELS=1",
-        "-e", "OLLAMA_NUM_PARALLEL=1"
+        "-e", "OLLAMA_NUM_PARALLEL=1",
+        "-e", "OLLAMA_KEEP_ALIVE=30m"
     )
     $expectedEnv = "OLLAMA_KV_CACHE_TYPE=q8_0"
 } elseif ($gpuMode -eq "gpu-high-vram") {
