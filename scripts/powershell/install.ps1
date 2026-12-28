@@ -571,7 +571,7 @@ helm upgrade --install ingress-nginx ingress-nginx/ingress-nginx `
 Write-Log "[OK] Ingress-Nginx Controller ready in namespace 'ingress-nginx'." -ForegroundColor Green
 
 # Apply semua Ingress terpusat (ArgoCD, MinIO, PGAdmin, Vault, Monitoring, & Bridge Jenkins/Nexus/SonarQube)
-$CentralIngressPath = Join-Path $ProjectRoot "k8s\ingress\nginx-ingress.yaml"
+$CentralIngressPath = Join-Path $ProjectRoot "k8s\nginx-ingress.yaml"
 if (Test-Path $CentralIngressPath) {
     kubectl apply -f $CentralIngressPath | Out-Null
     Write-Log "[OK] Centralized Ingress (nginx-ingress.yaml) applied." -ForegroundColor Green
@@ -857,7 +857,7 @@ $MonMinioMemLim   = if ($env:MINIO_MEM_LIMIT) { $env:MINIO_MEM_LIMIT } else { "5
 
 Write-Phase "PHASE 9 : MINIO (S3 OBJECT STORAGE) (NAMESPACE: $MinioNs)"
 
-$MinioManifestPath = Join-Path $ProjectRoot "k8s\minio\minio-stack.yaml"
+$MinioManifestPath = Join-Path $ProjectRoot "k8s\minio-stack.yaml"
 kubectl delete job minio-create-bucket -n $MinioNs --ignore-not-found | Out-Null
 
 $minioYaml = Render-YamlTemplate -TemplatePath $MinioManifestPath -Tokens @{
@@ -978,7 +978,7 @@ if ($WithMonitoring) {
     kubectl delete pod -l app.kubernetes.io/component=storegateway -n $MonNs --ignore-not-found | Out-Null
 
     # 4. Apply centralized Ingress (if present)
-    $CentralIngressPath = Join-Path $ProjectRoot "k8s\ingress\nginx-ingress.yaml"
+    $CentralIngressPath = Join-Path $ProjectRoot "k8s\nginx-ingress.yaml"
     if (Test-Path $CentralIngressPath) {
         kubectl apply -f $CentralIngressPath | Out-Null
     }

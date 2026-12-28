@@ -57,6 +57,7 @@ Beyond standard CI/CD and GitOps, the workload (`src/`) is designed as an **Auto
         ┌──────────────────────────────────────┐
         │   Host Windows (RTX 4050 6GB VRAM)   │
         │   Ollama Container (ollama-llm)      │
+        │   • Auto Profile: gpu-low-vram       │
         │   • Chat/Agent: qwen3:8b (Q4_K_M)    │
         │   • Embedding : nomic-embed-text     │
         └──────────────────────────────────────┘
@@ -66,7 +67,7 @@ Beyond standard CI/CD and GitOps, the workload (`src/`) is designed as an **Auto
 
 | Layer | Component | Role in AI Engineering Stack |
 | :--- | :--- | :--- |
-| **Inference Engine** | **Ollama (`ollama-llm`)** | Runs `qwen3:8b` (`Q4_K_M`) for reasoning/tool-calling and `nomic-embed-text` for embeddings on the host GPU (isolated VRAM). |
+| **Inference Engine** | **Ollama (`ollama-llm`)** | Runs `qwen3:8b` (`Q4_K_M`) for reasoning/tool-calling and `nomic-embed-text` for embeddings on the host GPU (auto-configured `gpu-low-vram` mode with `OLLAMA_FLASH_ATTENTION=1` & `OLLAMA_KV_CACHE_TYPE=q8_0`). |
 | **Orchestrator** | **Node.js v22 (`dev-apps`)** | Handles request flow: Redis cache check $\rightarrow$ `pgvector` RAG lookup $\rightarrow$ Ollama tool-calling $\rightarrow$ MCP execution $\rightarrow$ structured RCA response. |
 | **Knowledge Base (RAG)** | **PostgreSQL + `pgvector`** | Stores chunked Markdown runbooks, READMEs, and troubleshooting SOPs with metadata filtering (`service_name`, `category`, `severity`). |
 | **Action Layer (MCP)** | **`sre-mcp-server`** | Exposes **read-only** Kubernetes tools (`get_failing_pods`, `get_pod_logs`, `describe_hpa`) via RBAC ServiceAccount for safe AI guardrails. |
@@ -83,34 +84,34 @@ Beyond standard CI/CD and GitOps, the workload (`src/`) is designed as an **Auto
 
 ## 🏗️ Infrastructure & Ecosystem
 
-This project applies **Separation of Concerns**, dividing workloads between local Docker Compose services and Kubernetes deployments while unifying access through a single Ingress controller:
+This project applies **Separation of Concerns**, dividing workloads between local Docker Compose services and Kubernetes deployments while unifying access through a **single centralized Ingress manifest (`k8s/ingress/nginx-ingress.yaml`)**:
 
-### 1. Core Services (Docker Compose + Kubernetes Ingress Bridge)
+### 1. Core Services (Docker Compose + Centralized Ingress Bridge)
 - **Jenkins (`http://jenkins.local` / `http://localhost:8080`):** Orchestrates automated CI/CD pipelines (checkout, SonarQube SAST analysis, unit testing, Docker image build & promotion, and Helm values updates).
 - **SonarQube (`http://sonarqube.local` / `http://localhost:9002`):** Enforces code quality and security gates (`node-app-backend`). Automatically configured during setup with custom credentials and a static token (`jenkins-token-fixed`) saved to `.env` and synced to Vault.
-- **Sonatype Nexus 3 (`http://nexus.local` / `http://localhost:8082`):** Hosts the `raw-binaries` repository (`docker-24.0.9.tgz`, `buildx-v0.14.0.linux-amd64`, `kubectl`, `argocd-linux-amd64`, `sonar-scanner-cli-5.0.1.3006-linux.zip`, `terraform_1.9.0_linux_amd64.zip`) backed by a 3-Tier Binary Cache (`bin/` -> local Nexus -> Downloads/Internet). Can also cache GGUF model artifacts for offline builds.
+- **Sonatype Nexus 3 (`http://nexus.local` / `http://localhost:8082`):** Hosts the `raw-binaries` repository (`docker-24.0.9.tgz`, `buildx-v0.14.0.linux-amd64`, `kubectl`, `argocd-linux-amd64`, `sonar-scanner-cli-5.0.1.3006-linux.zip`, `terraform_1.9.0_linux_amd64.zip`) backed by a 3-Tier Binary Cache (`bin/` $\rightarrow$ local Nexus $\rightarrow$ Downloads/Internet).
 - **PostgreSQL + `pgvector` (`localhost:5432`):** Relational database and vector store backend for application workloads and RAG runbook embeddings.
-- **Ollama (`ollama-llm` on Host GPU):** Serves local LLMs (`qwen3:8b` / `nomic-embed-text`) via `http://host.docker.internal:11434`.
+- **Ollama (`ollama-llm` on Host GPU):** Automatically detects local NVIDIA GPU via `nvidia-smi` (with fallback path `C:\Windows\System32\nvidia-smi.exe`) and selects `gpu-low-vram` ($\le 6500$ MB), `gpu-high-vram`, or `cpu`. Serves `qwen3:8b` and `nomic-embed-text` at `http://host.docker.internal:11434`.
 
 ### 2. Kubernetes Services (`docker-desktop`)
-- **Ingress-Nginx Controller (`ingress-nginx` namespace):** Routes all local hostnames (`jenkins.local`, `nexus.local`, `sonarqube.local`, `argocd.local`, `pgadmin.local`, `vault.local`, `thanos.local`, `grafana.local`, `minio.local`, and `node-app-*.local`) to both Kubernetes services and Docker Compose host ports via `host.docker.internal` endpoints.
+- **Centralized Ingress-Nginx (`k8s/ingress/nginx-ingress.yaml`):** Consolidates all Kubernetes Ingress rules and Docker Compose bridge endpoints (`jenkins.local`, `nexus.local`, `sonarqube.local`, `argocd.local`, `pgadmin.local`, `vault.local`, `thanos.local`, `grafana.local`, `minio.local`, and `node-app-*.local`) into one maintainable manifest.
 - **Metrics-Server (`kube-system` namespace):** Installed and patched with `--kubelet-insecure-tls` during setup to provide pod/node CPU and memory metrics for `kubectl top` and Kubernetes **HorizontalPodAutoscaler (`autoscaling/v2`)**.
-- **ArgoCD (`argocd` namespace — `http://argocd.local`):** Lightweight GitOps continuous delivery controller managing `k8s/argocd/` and synchronizing workloads into `dev-apps`, `staging-apps`, and `prod-apps` with `ignoreDifferences` (`/spec/replicas`) enabled so ArgoCD coexists cleanly with HPA scaling.
-- **HashiCorp Vault (`vault` namespace — `http://vault.local` / `http://localhost:8200`):** Deployed with persistent storage (`1Gi`), automatically initialized/unsealed via `vault-keys.json` (with `.env` JSON backup recovery), and pre-seeded with all service credentials under KV v2 (`secret/`).
+- **ArgoCD (`argocd` namespace — `http://argocd.local`):** Lightweight GitOps continuous delivery controller with `crds.install=true`, managing `k8s/argocd/application.yaml` into `dev-apps`, `staging-apps`, and `prod-apps` with `ignoreDifferences` (`/spec/replicas`) enabled for HPA coexistence.
+- **HashiCorp Vault (`devops` namespace — `http://vault.local` / `http://localhost:8200`):** Deployed with persistent storage (`1Gi`), automatically initialized/unsealed via `vault-keys.json` (with `.env` JSON backup recovery), and pre-seeded with all service credentials under KV v2 (`secret/`).
 - **pgAdmin 4 (`monitoring` namespace — `http://pgadmin.local` / `http://localhost:8081`):** Web GUI for managing PostgreSQL and `pgvector` tables.
-- **Observability Stack (`monitoring` namespace):**
+- **Observability Stack (`monitoring` namespace — Optional via `-WithMonitoring`):**
   - **MinIO (`http://minio.local`):** S3-compatible object storage (`thanos` bucket) initialized via `minio-create-bucket` Job.
   - **Kube-Prometheus Stack (`kube-prom`):** Prometheus with Thanos sidecar integration, cross-namespace `ServiceMonitor` discovery (`release: kube-prom`), and **Grafana (`http://grafana.local`)**.
-  - **Thanos (`thanos`):** Deployed with Query (`http://thanos.local`), StoreGateway, and Compactor components backed by MinIO object storage.
-- **Sample Node.js + Local LLM Application (`dev-apps`, `staging-apps`, `prod-apps`):**
-  - Runs the web chat UI (`GET /`), inference/agent endpoint (`POST /ask`), and exposes `/metrics` (`prom-client`) for Prometheus/Thanos scraping (`node_app_http_requests_total`, `node_app_ai_inference_duration_seconds`). Supports both embedded fallback (`node-llama-cpp` + `Qwen2.5-0.5B-Instruct`) and host-accelerated Ollama (`qwen3:8b`).
+  - **Thanos (`thanos`):** Query (`http://thanos.local`), StoreGateway, and Compactor components backed by MinIO.
+  - **Conditional `ServiceMonitor`:** `install.ps1` automatically patches ArgoCD `node-app-dev` (`monitoring.enabled=true` when `-WithMonitoring` is set, or `false` when skipped) so sync never fails on missing `monitoring.coreos.com/v1` CRDs.
+- **Sample Node.js + Local LLM Application (`dev-apps`, `staging-apps`, `prod-apps`):** Runs the web chat UI (`GET /`), inference/agent endpoint (`POST /ask`), and exposes `/metrics` (`prom-client`) for Prometheus/Thanos scraping.
 
 ---
 
 ## 📂 Repository Structure
 
 ```text
-📦 npm
+📦 devops-npm-llm
  ┣ 📜 Jenkinsfile                     # Multi-environment CI/CD pipeline script
  ┣ 📂 bin                             # Cached Linux binaries uploaded to Nexus raw-binaries
  ┣ 📂 config                          # Local Docker Compose & Jenkins build definitions
@@ -119,39 +120,36 @@ This project applies **Separation of Concerns**, dividing workloads between loca
  ┃ ┣ 📜 Dockerfile.linux              # Jenkins Dockerfile for Linux Host workflow
  ┃ ┗ 📜 prometheus.yml                # Prometheus configuration reference
  ┣ 📂 k8s
- ┃ ┣ 📂 argocd                        # ArgoCD values, Ingress, and Application manifests
- ┃ ┃ ┣ 📜 argocd-values.yaml
- ┃ ┃ ┣ 📜 argocd-ingress.yaml
+ ┃ ┣ 📂 argocd                        # ArgoCD Helm values & Application manifests
+ ┃ ┃ ┣ 📜 argocd-values.yaml          # Static values (crds.install=true)
  ┃ ┃ ┗ 📜 application.yaml            # Multi-env Applications with HPA ignoreDifferences
- ┃ ┣ 📂 compose-ingress               # Auto-generated K8s Service/Endpoints/Ingress for Compose
- ┃ ┃ ┗ 📜 docker-compose-ingress.yaml
- ┃ ┣ 📂 helm-chart                    # Application Helm Chart (dev, staging, prod values)
- ┃ ┃ ┣ 📂 templates
- ┃ ┃ ┃ ┣ 📜 deployment.yaml           # Deployment with configurable compute resources
- ┃ ┃ ┃ ┣ 📜 service.yaml              # ClusterIP Service exposing named 'http' port
- ┃ ┃ ┃ ┣ 📜 ingress.yaml              # Ingress rules for *.local domains
- ┃ ┃ ┃ ┣ 📜 servicemonitor.yaml       # Prometheus Operator ServiceMonitor (/metrics)
- ┃ ┃ ┃ ┗ 📜 hpa.yaml                  # HorizontalPodAutoscaler (autoscaling/v2)
- ┃ ┃ ┣ 📜 Chart.yaml
- ┃ ┃ ┣ 📜 values-dev.yaml
- ┃ ┃ ┣ 📜 values-staging.yaml
- ┃ ┃ ┗ 📜 values-prod.yaml
- ┃ ┣ 📂 monitoring                    # Auto-generated manifests by install.ps1 (Phase 8)
- ┃ ┃ ┣ 📜 minio-stack.yaml
- ┃ ┃ ┣ 📜 thanos-objstore-secret.yaml
+ ┃ ┣ 📂 ingress                       # Centralized Ingress & Docker Compose bridge
+ ┃ ┃ ┗ 📜 nginx-ingress.yaml          # Single manifest for all *.local domains
+ ┃ ┣ 📂 minio                         # MinIO object storage manifest template
+ ┃ ┃ ┗ 📜 minio-stack.yaml
+ ┃ ┣ 📂 monitoring                    # Monitoring Helm values & Secret templates
  ┃ ┃ ┣ 📜 prom-values.yaml
- ┃ ┃ ┣ 📜 thanos-values.yaml
- ┃ ┃ ┗ 📜 monitoring-ingress.yaml
- ┃ ┣ 📜 pgadmin-ingress.yaml          # Auto-generated Ingress for pgAdmin 4
- ┃ ┗ 📜 vault-ingress.yaml            # Auto-generated Ingress for HashiCorp Vault UI
+ ┃ ┃ ┣ 📜 thanos-objstore-secret.yaml
+ ┃ ┃ ┗ 📜 thanos-values.yaml
+ ┃ ┗ 📂 helm-chart                    # Application Helm Chart (dev, staging, prod values)
+ ┃   ┣ 📂 templates
+ ┃   ┃ ┣ 📜 deployment.yaml           # Deployment with configurable compute resources
+ ┃   ┃ ┣ 📜 service.yaml              # ClusterIP Service exposing named 'http' port
+ ┃   ┃ ┣ 📜 ingress.yaml              # Ingress rules for *.local domains
+ ┃   ┃ ┣ 📜 servicemonitor.yaml       # Conditional ServiceMonitor (monitoring.enabled)
+ ┃   ┃ ┗ 📜 hpa.yaml                  # HorizontalPodAutoscaler (autoscaling/v2)
+ ┃   ┣ 📜 Chart.yaml
+ ┃   ┣ 📜 values-dev.yaml
+ ┃   ┣ 📜 values-staging.yaml
+ ┃   ┗ 📜 values-prod.yaml
  ┣ 📂 scripts
  ┃ ┣ 📂 bash                          # Linux / Vagrant setup & teardown scripts
  ┃ ┃ ┣ 📜 install.sh
  ┃ ┃ ┣ 📜 teardown.sh
  ┃ ┃ ┗ 📜 Vagrantfile
  ┃ ┗ 📂 powershell                    # Unified Windows PowerShell automation scripts
- ┃   ┣ 📜 install.ps1                 # Master installer (Phases 0–9)
- ┃   ┗ 📜 uninstall.ps1               # Master uninstaller + Scale-Down/Up Hibernate mode
+ ┃   ┣ 📜 install.ps1                 # Master installer (Phases 0–10)
+ ┃   ┗ 📜 uninstall.ps1               # Master uninstaller, Hibernate & -ResetWsl
  ┣ 📂 src                             # Node.js v22 AI Orchestrator + prom-client app
  ┃ ┣ 📜 Dockerfile                    # node:22-bookworm-slim base image
  ┃ ┣ 📜 index.js                      # Express server, Web UI, /ask LLM & /metrics endpoints
@@ -165,11 +163,11 @@ This project applies **Separation of Concerns**, dividing workloads between loca
 
 ## ⚙️ Environment Variables (`.env` Setup)
 
-Create a `.env` file in the project root (`npm/.env`) before running `install.ps1`:
+Create a `.env` file in the project root before running `install.ps1`:
 
 ```env
 # --- Jenkins Workspace & Credentials ---
-LOCAL_PROJECT_PATH=C:/Users/evoel/Downloads/labs_dedi/npm
+LOCAL_PROJECT_PATH=C:/Users/evoel/Downloads/labs_dedi/devops-npm-llm
 WORKSPACE_NAME=npm-cicd
 WORKSPACE_DIR=/var/jenkins_home/workspace/npm-cicd
 JENKINS_USER=jenkins
@@ -195,20 +193,17 @@ SONAR_PASSWORD=Kul!kS0narLocal
 ARGOCD_PASSWORD=P4ssw0rdArgoCD
 GRAFANA_PASSWORD=P4ssw0rdGrafana
 
-# --- Artemis ---
-ARTEMIS_USER=admin
-ARTEMIS_PASSWORD=artemisadmin
-
-# --- Kubernetes & Monitoring Stack ---
+# --- Kubernetes & Namespaces ---
 KUBE_CONTEXT=docker-desktop
 NAMESPACE=monitoring
+MINIO_NAMESPACE=devops
 
 # --- Local LLM (Ollama Host Integration) ---
 OLLAMA_BASE_URL=http://host.docker.internal:11434
 OLLAMA_CHAT_MODEL=qwen3:8b
 OLLAMA_EMBED_MODEL=nomic-embed-text
 
-# --- MinIO Object Storage (Kubernetes Monitoring Backend) ---
+# --- MinIO Object Storage ---
 MINIO_ROOT_USER=admin
 MINIO_ROOT_PASSWORD=password123
 MINIO_BUCKET=thanos
@@ -259,8 +254,6 @@ RELEASE_THANOS=thanos
 WEBHOOK_PROXY_URL=https://smee.io/SXA0wgagJl6hvkFk
 ```
 
-*(Note: `install.ps1` also automatically parses optional Telegram Bot tokens, `chatId`, and backup Vault JSON blocks if included in `.env`.)*
-
 ---
 
 ## 🚀 Step-by-Step Installation
@@ -271,25 +264,27 @@ Ensure **Docker Desktop** and its built-in **Kubernetes** cluster are running, t
 ```powershell
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 
-# 1. Full Idempotent Setup (CI/CD, GitOps, Metrics-Server, Vault, SonarQube & Observability Stack)
+# 1. Core Setup (CI/CD, GitOps, Ollama GPU, Vault, SonarQube, Centralized Ingress)
+#    Automatically sets ArgoCD monitoring.enabled=false
 .\scripts\powershell\install.ps1
 
-# 2. Optional Flags:
-.\scripts\powershell\install.ps1 -CleanVault      # Force reset & re-initialize HashiCorp Vault
-.\scripts\powershell\install.ps1 -SkipMonitoring  # Deploy CI/CD & GitOps stack only
+# 2. Full Setup including Observability Stack (Prometheus + Thanos + Grafana)
+#    Automatically sets ArgoCD monitoring.enabled=true
+.\scripts\powershell\install.ps1 -WithMonitoring
+
+# 3. Force reset & re-initialize HashiCorp Vault
+.\scripts\powershell\install.ps1 -CleanVault
 ```
 
 #### Installation Phases (`install.ps1`):
 - **Phase 0:** Loads `.env`, validates `docker`, `kubectl`, `helm`, and verifies the 3-Tier Binary Cache (`bin/`).
-- **Phase 1:** Fixes volume permissions (`npm_jenkins_home`, `nexus_data`) and starts Docker Compose services (`config/docker-compose.yml`).
-- **Phase 2:** Waits for Nexus 3 REST API, configures admin credentials, creates `raw-binaries`, and uploads cached binaries.
-- **Phase 3:** Validates Kubernetes context (`docker-desktop`), installs `ingress-nginx`, configures the **Docker Compose Ingress Bridge**, and installs/patches **`metrics-server`** (`--kubelet-insecure-tls`) for HPA and `kubectl top`.
-- **Phase 4:** Deploys lightweight ArgoCD, sets admin password from `.env`, and exposes `http://argocd.local`.
-- **Phase 5:** Deploys `pgadmin4` into the `monitoring` namespace and exposes `http://pgadmin.local`.
-- **Phase 6:** Deploys HashiCorp Vault, initializes/unseals via `vault-keys.json`, enables KV v2 (`secret/`), syncs all credentials, and exposes `http://vault.local`.
-- **Phase 7:** Configures SonarQube password, creates `node-app-backend`, generates `jenkins-token-fixed`, updates `.env`, and syncs to Vault.
-- **Phase 8:** Generates manifests in `k8s/monitoring/`, deploys MinIO + bucket job, `kube-prom` (with cross-namespace `ServiceMonitor` discovery), `thanos`, and `monitoring-ingress`.
-- **Phase 9:** Automatically registers all `.local` domains (including `node-app-*.local`) into `C:\Windows\System32\drivers\etc\hosts` and flushes DNS.
+- **Phase 1:** Starts Docker Compose services (`config/docker-compose.yml`).
+- **Phase 2:** Detects host GPU (`nvidia-smi` with `System32` fallback), automatically configures `ollama-llm` (`gpu-low-vram` / `gpu-high-vram` / `cpu`), and pulls models if needed.
+- **Phase 3:** Configures Nexus 3 REST API, `raw-binaries` repository, and uploads cached binaries.
+- **Phase 4:** Validates Kubernetes context (`docker-desktop`), installs `ingress-nginx`, applies **`k8s/ingress/nginx-ingress.yaml`**, and installs/patches `metrics-server`.
+- **Phase 5:** Deploys ArgoCD (`crds.install=true`), sets admin password, and bootstraps `k8s/argocd/application.yaml`.
+- **Phase 6–9:** Deploys pgAdmin 4, MinIO, HashiCorp Vault (auto-init/unseal + KV v2 seeding), SonarQube config, and registers `.local` domains in Windows `hosts`.
+- **Phase 10:** *(Optional via `-WithMonitoring`)* Deploys Kube-Prometheus Stack + Thanos, reapplies `nginx-ingress.yaml`, and toggles `monitoring.enabled` on ArgoCD `node-app-dev`.
 
 ### Option B: Vagrant Workflow (Linux VM)
 ```bash
@@ -323,37 +318,13 @@ sed -i -e 's/\r$//' install.sh
 | **Node.js App (Stg)** | `http://node-app-staging.local` | — | Public endpoint (Namespace: `staging-apps`) |
 | **Node.js App (Prod)** | `http://node-app-prod.local` | — | Public endpoint (Namespace: `prod-apps`) |
 
-> **💡 Tip (Connecting Kubernetes pgAdmin to Docker PostgreSQL):** Because pgAdmin runs inside **Kubernetes** while PostgreSQL runs on **Docker Desktop**, standard `localhost` or `127.0.0.1` inside pgAdmin will result in a `Connection Refused` error. Use `host.docker.internal` (or your host machine's local IPv4 address from `ipconfig`) as the Host name/address when adding the server in pgAdmin.
-
----
-
-## 🔐 Automated Vault Secrets Structure
-
-`install.ps1` populates HashiCorp Vault (`secret/`) with the following paths:
-
-```text
-secret/
- ┣ 📂 database/postgres        -> { username, password }
- ┣ 📂 pgadmin                  -> { admin_email, admin_password }
- ┣ 📂 minio                    -> { root_user, root_password }
- ┣ 📂 artemis                  -> { admin_user, admin_password }
- ┣ 📂 nexus                    -> { admin_user, admin_password }
- ┣ 📂 argocd                   -> { admin_user, admin_password }
- ┣ 📂 sonarqube                -> { url, password, token }
- ┣ 📂 grafana                  -> { admin_user, admin_password, url }
- ┗ 📂 jenkins/
-   ┣ 📜 admin                  -> { admin_user, admin_password }
-   ┣ 📜 github                 -> { username, token }
-   ┣ 📜 dockerhub              -> { username, password }
-   ┣ 📜 telegram               -> { bot_token, chat_id }
-   ┗ 📜 github-webhook         -> { repo_url, webhook_proxy_url }
-```
+> **💡 Tip (Connecting Kubernetes pgAdmin to Docker PostgreSQL):** Use `host.docker.internal` (or your host machine's local IPv4 address from `ipconfig`) as the Host name/address when adding the server in pgAdmin.
 
 ---
 
 ## 🛠️ Hibernate (Scale-Down / Scale-Up) & Full Cleanup
 
-`uninstall.ps1` supports both **zero-data-loss hibernation** (to free up RAM/CPU while keeping PVCs, MinIO buckets, Vault storage, and Docker volumes intact) and **full teardown**:
+`uninstall.ps1` is wrapped in `try / catch / finally` for clean error reporting and supports zero-data-loss hibernation, full teardown, and optional WSL shutdown:
 
 ```powershell
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
@@ -363,253 +334,64 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 
 # 2. Wake Up Lab (Scale K8s pods back up in dependency order & start Compose containers)
 .\scripts\powershell\uninstall.ps1 -ScaleUp
-# Note: Re-run .\scripts\powershell\install.ps1 after -ScaleUp if Vault requires auto-unseal.
 
-# 3. Partial or Full Cleanup (Preserves Docker volumes & Terraform CLI)
-.\scripts\powershell\uninstall.ps1 -OnlyArgoSamples  # Remove ArgoCD sample apps only
-.\scripts\powershell\uninstall.ps1 -KeepMonitoring   # Keep Prometheus/Thanos/Grafana & pgAdmin
-.\scripts\powershell\uninstall.ps1 -KeepIngress      # Keep ingress-nginx controller
-.\scripts\powershell\uninstall.ps1                   # Full cleanup of all K8s & Compose resources
+# 3. Remove ArgoCD sample applications only
+.\scripts\powershell\uninstall.ps1 -OnlyArgoSamples
+
+# 4. Full Cleanup (Preserves Ollama models & Docker volumes)
+.\scripts\powershell\uninstall.ps1
+
+# 5. Full Cleanup + Shutdown WSL (resets kubelet/VmmemWSL state)
+.\scripts\powershell\uninstall.ps1 -ResetWsl
 ```
 
 ---
 
-## 🔧 Troubleshooting & Operations Guide
+## 🔧 Troubleshooting & Quick Reference
 
 ### 1. Optimizing VmmemWSL & GPU VRAM (`RTX 4050 6GB`)
-Running JVM workloads (Jenkins, SonarQube, Nexus) alongside Kubernetes, Prometheus, Thanos, and a local LLM can cause WSL2 memory pressure or Kubernetes API (`127.0.0.1:6443`) TLS handshake timeouts. Create or update `C:\Users\<USER>\.wslconfig`:
+Create or update `C:\Users\<USER>\.wslconfig`:
 
 ```toml
 [wsl2]
-# Sweet spot for 16GB total RAM (50% WSL2, 50% Windows 11 + browser + Docker Desktop)
 memory=8GB
 processors=6
 swap=4GB
 pageReporting=true
-# More stable for CUDA/GPU memory allocation compared to 'gradual'
 autoMemoryReclaim=disabled
 ```
 
-For **Ollama (`qwen3:8b`)** on a 6GB VRAM GPU, keep inference stable by setting:
-- `OLLAMA_NUM_PARALLEL=1`
-- `num_ctx=4096`
+Apply changes by running `wsl --shutdown` in PowerShell and restarting Docker Desktop.
 
-*(Apply WSL changes by running `wsl --shutdown` in PowerShell and restarting Docker Desktop.)*
+### 2. Verify Centralized Ingress & Ollama GPU Mode
+```powershell
+# Verify all centralized Ingress routes
+kubectl apply -f k8s/ingress/nginx-ingress.yaml
+kubectl get ingress -A
 
----
-
-### 2. Local DNS Resolution & Windows `hosts` Configuration
-If local `.local` domains fail to resolve or `ipconfig /flushdns` requires elevation:
-
-1. **Open PowerShell as Administrator** (`Win + X` $\rightarrow$ **Terminal (Admin)**).
-2. **Append all environment domains and flush DNS:**
-   ```powershell
-   Add-Content -Path "C:\Windows\System32\drivers\etc\hosts" -Value "`n127.0.0.1 node-app-dev.local node-app-staging.local node-app-prod.local"
-   ipconfig /flushdns
-   ```
-
----
-
-### 3. Registering & Managing Multi-Environment Argo CD Applications (`k8s/argocd/application.yaml`)
-Do **not** apply Helm values files directly via `kubectl apply -f k8s/helm-chart/values-dev.yaml` if you want Argo CD to manage and track the workload.
-
-* **Register All Environments (`dev`, `staging`, `prod`):**
-  ```powershell
-  kubectl apply -f k8s/argocd/application.yaml
-  ```
-* **Branch-to-Environment Mapping:**
-  * `node-app-dev` $\rightarrow$ branch `dev` (`values-dev.yaml` $\rightarrow$ namespace `dev-apps`)
-  * `node-app-staging` $\rightarrow$ branch `staging` (`values-staging.yaml` $\rightarrow$ namespace `staging-apps`)
-  * `node-app-prod` $\rightarrow$ branch `main` (`values-prod.yaml` $\rightarrow$ namespace `prod-apps`)
-* **HPA Coexistence (`ignoreDifferences`):** Each `Application` in `k8s/argocd/application.yaml` includes `ignoreDifferences` on `/spec/replicas` together with `RespectIgnoreDifferences=true` so Argo CD does not revert replica counts when HPA scales pods.
-
----
-
-### 4. Horizontal Pod Autoscaler (HPA) & `metrics-server` Troubleshooting
-If Argo CD stays in **`Progressing`** or `kubectl get hpa -n dev-apps` displays `cpu: <unknown>/70%, memory: <unknown>/80%`:
-
-1. **Verify `metrics-server` Pod & Metrics API:**
-   ```powershell
-   kubectl get pods -n kube-system -l k8s-app=metrics-server
-   kubectl top pods -n dev-apps
-   kubectl get hpa -n dev-apps
-   ```
-2. **Apply `--kubelet-insecure-tls` Patch Manually (if not run via `install.ps1`):**
-   ```powershell
-   kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
-   kubectl --% patch deployment metrics-server -n kube-system --type=json -p="[{\"op\": \"add\", \"path\": \"/spec/template/spec/containers/0/args/-\", \"value\": \"--kubelet-insecure-tls\"}]"
-   ```
-3. **Ensure `resources.requests` Are Defined:** HPA requires `resources.requests.cpu` and `resources.requests.memory` in `k8s/helm-chart/templates/deployment.yaml` (`values-*.yaml`).
-
----
-
-### 5. Application Observability (`ServiceMonitor` $\rightarrow$ Prometheus $\rightarrow$ Thanos $\rightarrow$ Grafana)
-The Node.js application exposes Prometheus metrics on `GET /metrics` via `prom-client`, scraped automatically by `k8s/helm-chart/templates/servicemonitor.yaml` (matched by `release: kube-prom` and named port `http`).
-
-* **Verify Scrape Target & Endpoint:**
-  ```powershell
-  kubectl get servicemonitor,svc,pods -n dev-apps
-  curl.exe -s http://node-app-dev.local/metrics | Select-Object -First 25
-  ```
-* **Useful PromQL Queries in Thanos (`http://thanos.local`) & Grafana (`http://grafana.local`):**
-  * **HTTP Request Rate (RPS):**
-    ```promql
-    sum by (route, status_code) (rate(node_app_http_requests_total{namespace="dev-apps"}[1m]))
-    ```
-  * **Average Local LLM Inference Latency (Seconds):**
-    ```promql
-    rate(node_app_ai_inference_duration_seconds_sum{namespace="dev-apps"}[5m]) / rate(node_app_ai_inference_duration_seconds_count{namespace="dev-apps"}[5m])
-    ```
-  * **Pod Resident Memory Usage (MB):**
-    ```promql
-    process_resident_memory_bytes{namespace="dev-apps"} / 1024 / 1024
-    ```
-
----
-
-### 6. Local LLM Runtime Notes (`Ollama` & `node-llama-cpp` Fallback)
-- **Primary Mode (Ollama GPU):** Connects from Kubernetes pods to `http://host.docker.internal:11434` using `qwen3:8b` (`Q4_K_M`) and `nomic-embed-text`.
-- **Embedded Fallback (`node-llama-cpp` + `Qwen2.5-0.5B`):** Requires `node:22-bookworm-slim` (`glibc`, not `alpine`), `"type": "module"` in `src/package.json`, and at least `768Mi` request / `1536Mi` limit.
-- **Test Chat / Agent API via PowerShell:**
-  ```powershell
-  Invoke-RestMethod -Uri "http://node-app-dev.local/ask" `
-    -Method Post `
-    -ContentType "application/json" `
-    -Body '{"prompt": "Kenapa node-app-hpa di dev-apps statusnya Degraded?"}' | Format-List
-  ```
-
----
-
-### 7. Resolving Argo CD `ComparisonError`, `404 Not Found` Ingress & `ImagePullBackOff`
-- **`ComparisonError` (Missing Branch):**
-  ```powershell
-  git checkout dev && git pull origin dev
-  git checkout -B staging && git push -u origin staging
-  git checkout -B main && git push -u origin main
-  git checkout dev
-  ```
-- **Force Immediate Argo CD Hard Refresh:**
-  ```powershell
-  kubectl patch application node-app-dev -n argocd --type merge -p '{"metadata":{"annotations":{"argocd.argoproj.io/refresh":"hard"}}}'
-  kubectl patch application node-app-staging -n argocd --type merge -p '{"metadata":{"annotations":{"argocd.argoproj.io/refresh":"hard"}}}'
-  kubectl patch application node-app-prod -n argocd --type merge -p '{"metadata":{"annotations":{"argocd.argoproj.io/refresh":"hard"}}}'
-  ```
-
----
-
-### 8. CI/CD Strategy: Image Promotion & Multi-Environment
-Following the **Build Once, Deploy Anywhere** pattern:
-* **Dev (`branch: dev` — `http://node-app-dev.local`):** Checkout, unit tests, SonarQube SAST, Docker build (e.g., `64-dev`), push to Docker Hub, update `values-dev.yaml`.
-* **Staging (`branch: staging` — `http://node-app-staging.local`):** **No rebuild.** Re-tags verified image via `IMAGE_TAG_TO_PROMOTE` and updates `values-staging.yaml`.
-* **Production (`branch: main` — `http://node-app-prod.local`):** **No rebuild.** Re-tags verified image and updates `values-prod.yaml`, gated by a manual **Approval Gate**.
-
----
-
-### 9. Resetting Jenkins Build Counter & Docker Maintenance
-Open **Jenkins $\rightarrow$ Manage Jenkins $\rightarrow$ Script Console**:
-
-```groovy
-def job = Jenkins.instance.getItem("npm-cicd")
-job.builds.each { it.delete() }
-job.nextBuildNumber = 1
-job.saveNextBuildNumber()
-println "Build history cleared. Next build will start at #1"
+# Verify GPU detection inside ollama-llm container
+docker exec ollama-llm nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
 ```
 
+### 3. Force ArgoCD Hard Refresh & Toggle `ServiceMonitor`
 ```powershell
-# Reset WSL2 networking if Docker Desktop encounters SSL/API timeouts
-wsl --shutdown
+# Toggle ServiceMonitor manually (if needed)
+kubectl patch application node-app-dev -n argocd --type merge -p '{"spec":{"source":{"helm":{"parameters":[{"name":"monitoring.enabled","value":"false"}]}}}}'
 
-# Clean unused dangling images/containers (omit --volumes to keep persistent data)
-docker system prune -a
+# Hard refresh all environments
+kubectl patch application node-app-dev -n argocd --type merge -p '{"metadata":{"annotations":{"argocd.argoproj.io/refresh":"hard"}}}'
+kubectl patch application node-app-staging -n argocd --type merge -p '{"metadata":{"annotations":{"argocd.argoproj.io/refresh":"hard"}}}'
+kubectl patch application node-app-prod -n argocd --type merge -p '{"metadata":{"annotations":{"argocd.argoproj.io/refresh":"hard"}}}'
 ```
 
----
-
-### 10. Manual Build, Deploy & Verification (`dev` Environment)
-
+### 4. Test Chat / Agent API & Prometheus Metrics
 ```powershell
-# 1. Build & Push Docker Image
-docker build -t ku12nia/nodejs:manual-test ./src
-docker push ku12nia/nodejs:manual-test
+Invoke-RestMethod -Uri "http://node-app-dev.local/ask" `
+  -Method Post `
+  -ContentType "application/json" `
+  -Body '{"prompt": "Kenapa node-app-hpa di dev-apps statusnya Degraded?"}' | Format-List
 
-# 2. Update tag in k8s/helm-chart/values-dev.yaml -> tag: "manual-test"
-
-# 3. Apply Argo CD Application & Restart Deployment
-kubectl apply -f k8s/argocd/application.yaml
-kubectl rollout restart deployment/node-app -n dev-apps
-kubectl patch application node-app-dev -n argocd --type merge -p "{\"metadata\":{\"annotations\":{\"argocd.argoproj.io/refresh\":\"hard\"}}}"
-
-# 4. Verify Argo CD Sync Status, HPA & Pod Health
-kubectl get application node-app-dev -n argocd -o jsonpath="{range .status.resources[*]}{.kind}{'\t'}{.name}{'\t'}{.health.status}{'\t'}{.health.message}{'\n'}{end}"
-kubectl get hpa,pods -n dev-apps
-
-# 5. Catetan
-kubectl scale deploy node-app -n staging-apps --replicas=0
-kubectl scale deploy node-app -n prod-apps --replicas=0
-
-kubectl scale deploy kube-prom-grafana -n monitoring --replicas=0
-kubectl scale deploy kube-prom-kube-prometheus-operator -n monitoring --replicas=0
-kubectl scale deploy kube-prom-kube-state-metrics -n monitoring --replicas=0
-kubectl scale deploy minio -n monitoring --replicas=0
-kubectl scale deploy thanos-compactor -n monitoring --replicas=0
-kubectl scale deploy thanos-query -n monitoring --replicas=0
-
-kubectl scale statefulset prometheus-kube-prom-kube-prometheus-prometheus -n monitoring --replicas=0
-kubectl scale statefulset thanos-storegateway -n monitoring --replicas=0
-
-docker build -t ku12nia/nodejs:sre-copilot ./src
-
-docker rm -f ollama-llm
-docker run -d `
-  --gpus "device=0" `
-  --restart unless-stopped `
-  --name ollama-llm `
-  -p 11434:11434 `
-  -v ollama_models:/root/.ollama `
-  -e NVIDIA_VISIBLE_DEVICES=all `
-  -e NVIDIA_DRIVER_CAPABILITIES=compute,utility `
-  -e OLLAMA_FLASH_ATTENTION=1 `
-  -e OLLAMA_KV_CACHE_TYPE=q8_0 `
-  -e OLLAMA_MAX_LOADED_MODELS=1 `
-  -e OLLAMA_NUM_PARALLEL=1 `
-  ollama/ollama:latest
-
---hit--
-
-1..10 | ForEach-Object {
-    curl.exe -s http://node-app-dev.local/ > $null
-    Start-Sleep -Seconds 1
-}
-
-k8s/
-├── argocd/
-│   ├── application.yaml        # (yang sudah ada)
-│   └── argocd-values.yaml      # statis 100%, tidak perlu placeholder
-├── ingress/
-│   └── nginx-ingress.yaml      # semua Ingress + bridge Docker Compose
-├── minio/
-│   └── minio-stack.yaml        # template Deployment, Service, Job MinIO
-└── monitoring/
-    ├── prom-values.yaml        # template Helm values Prometheus
-    ├── thanos-objstore-secret.yaml
-    └── thanos-values.yaml      # template Helm values Thanos
-
-
-### 3. Checklist file yang aman dihapus setelah digabung
-Setelah semua Ingress dipindah ke `k8s/ingress/nginx-ingress.yaml` (atau di-handle `install.ps1`), kamu bisa menghapus file-file yang berserakan ini[cite: 4]:
-* `k8s/monitoring/minio-ingress.yaml`[cite: 4]
-* `k8s/monitoring/minio-stack.yaml`[cite: 4]
-* `k8s/argocd/argocd-ingress.yaml`[cite: 4]
-* `k8s/minio/minio-ingress.yaml`[cite: 4]
-* `k8s/monitoring/monitoring-ingress.yaml`[cite: 4]
-* `k8s/pgadmin-ingress.yaml`[cite: 4]
-* `k8s/vault-ingress.yaml`[cite: 4]
-
-**Jangan lupa:** di `install.ps1`, ubah path yang tadinya mengarah ke `k8s\compose-ingress\docker-compose-ingress.yaml` menjadi `k8s\ingress\nginx-ingress.yaml` supaya tidak error file not found[cite: 3].
-
-*Verifikasi:* Setelah merapikan file, jalankan `kubectl apply -f k8s/ingress/nginx-ingress.yaml` lalu `kubectl get ingress -A`. Semua domain (`argocd.local`, `minio.local`, `pgadmin.local`, dll.) harus tetap muncul dengan kolom `ADDRESS` terisi.
-
+curl.exe -s http://node-app-dev.local/metrics | Select-Object -First 25
 ```
 
 ---
@@ -622,7 +404,7 @@ git config --global user.email "dedimk.devops@gmail.com"
 
 git status
 git add .
-git commit -m "feat(ai): document Autonomous SRE Co-Pilot architecture (RAG, MCP, Ollama)"
+git commit -m "docs: update README with centralized ingress, GPU auto-detect, and conditional ServiceMonitor"
 git push origin dev
 ```
 
