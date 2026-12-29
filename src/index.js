@@ -21,7 +21,7 @@ const httpRequestsTotal = new client.Counter({
 
 const aiInferenceDuration = new client.Histogram({
   name: 'node_app_ai_inference_duration_seconds',
-  help: 'Durasi generasi jawaban LLM lokal dalam detik',
+  help: 'Local LLM answer generation duration in seconds',
   labelNames: ['mode', 'model'],
   buckets: [0.5, 1, 2, 5, 10, 20, 30, 60, 120],
   registers: [register],
@@ -29,12 +29,12 @@ const aiInferenceDuration = new client.Histogram({
 
 const aiToolCallsTotal = new client.Counter({
   name: 'node_app_ai_tool_calls_total',
-  help: 'Total pemanggilan tool MCP/K8s oleh LLM',
+  help: 'Total MCP/K8s tool calls by LLM',
   labelNames: ['tool_name'],
   registers: [register],
 });
 
-// Middleware logging & counter HARUS di atas express.static
+// --- 2. Middleware logging and counter ---
 app.use((req, res, next) => {
   if (req.path === '/metrics') return next();
   const start = Date.now();
@@ -60,8 +60,8 @@ app.use((req, res, next) => {
 
 app.use(express.static(path.join(__dirname, 'public')));
 
-// --- 2. Lightweight In-Memory Cache (Pengganti Redis untuk Local Lab) ---
-const CACHE_TTL_MS = 5 * 60 * 1000; // 5 menit
+// --- 3. Lightweight In-Memory Cache (Redis Alternative for Local Lab) ---
+const CACHE_TTL_MS = 5 * 60 * 1000; // TTL calculation in minutes
 const responseCache = new Map();
 
 function getCachedAnswer(key) {
@@ -82,7 +82,7 @@ function setCachedAnswer(key, data) {
   responseCache.set(key, { data, expiresAt: Date.now() + CACHE_TTL_MS });
 }
 
-// --- 3. Setup Kubernetes Client (Read-Only) ---
+// --- 4. Setup Kubernetes Client (Read-Only) ---
 const kc = new k8s.KubeConfig();
 try {
   kc.loadFromCluster(); // Saat jalan di dalam Pod Kubernetes
@@ -92,13 +92,13 @@ try {
 const coreV1Api = kc.makeApiClient(k8s.CoreV1Api);
 const autoscalingV2Api = kc.makeApiClient(k8s.AutoscalingV2Api);
 
-// --- 4. Definisi Tools untuk Ollama (Tool Calling / MCP Style) ---
+// --- 4.1 Definition of Tools for Ollama (Tool Calling / MCP Style) ---
 const sreTools = [
   {
     type: 'function',
     function: {
       name: 'get_pods_status',
-      description: 'Mengambil daftar dan status pod di namespace Kubernetes tertentu (termasuk yang CrashLoopBackOff, Pending, atau Running).',
+      description: 'Getting the list and status of pods in a specific Kubernetes namespace (including those that are CrashLoopBackOff, Pending, or Running).',
       parameters: {
         type: 'object',
         properties: {
@@ -112,7 +112,7 @@ const sreTools = [
     type: 'function',
     function: {
       name: 'get_pod_logs',
-      description: 'Mengambil baris log terakhir dari pod Kubernetes untuk analisis error.',
+      description: 'Fetching the last log line from a Kubernetes pod to check for errors.',
       parameters: {
         type: 'object',
         properties: {
@@ -128,7 +128,7 @@ const sreTools = [
     type: 'function',
     function: {
       name: 'describe_hpa',
-      description: 'Mengecek status dan metrik CPU/Memory pada HorizontalPodAutoscaler (HPA).',
+      description: 'Checking the CPU/Memory status and metrics on a HorizontalPodAutoscaler (HPA).',
       parameters: {
         type: 'object',
         properties: {
@@ -181,7 +181,7 @@ async function executeSreTool(name, args = {}) {
         maxReplicas: hpa.spec?.maxReplicas,
         currentReplicas: hpa.status?.currentReplicas,
         desiredReplicas: hpa.status?.desiredReplicas,
-        currentMetrics: hpa.status?.currentMetrics || 'UNKNOWN (Cek metrics-server & resources.requests)',
+        currentMetrics: hpa.status?.currentMetrics || 'UNKNOWN (Check metrics-server & resources.requests)',
         conditions: hpa.status?.conditions,
       });
     }
@@ -192,7 +192,7 @@ async function executeSreTool(name, args = {}) {
   }
 }
 
-// --- 5. Konfigurasi Hybrid Ollama (Fast vs Deep) ---
+// --- 5. Hybrid Ollama Configutation (Fast vs Deep) ---
 const OLLAMA_URL = process.env.OLLAMA_URL || 'http://host.docker.internal:11434/api/chat';
 const LLM_MODEL_FAST = process.env.LLM_MODEL_FAST || 'qwen3:4b';
 const LLM_MODEL_DEEP = process.env.LLM_MODEL_DEEP || 'qwen3:8b';
@@ -204,7 +204,7 @@ const LLM_PROFILES = {
     think: false,
     keep_alive: '10m',
     options: {
-      num_ctx: 4096,     // Lega di 6GB VRAM untuk qwen3:4b (100% GPU)
+      num_ctx: 4096,
       num_predict: 384,
       num_gpu: 99,
       temperature: 0.2,
@@ -213,10 +213,10 @@ const LLM_PROFILES = {
   },
   deep: {
     model: LLM_MODEL_DEEP,
-    think: false,        // Ubah ke true jika butuh reasoning panjang di Telegram
+    think: false,
     keep_alive: '5m',
     options: {
-      num_ctx: 2048,     // Dikunci 2048 agar qwen3:8b tetap muat di 6GB VRAM
+      num_ctx: 2048,
       num_predict: 768,
       num_gpu: 99,
       temperature: 0.2,
@@ -294,25 +294,23 @@ app.post('/ask', async (req, res) => {
       {
         role: 'system',
         content:
-          'Kamu adalah Autonomous SRE Co-Pilot. Kamu memiliki akses ke tools Kubernetes read-only (get_pods_status, get_pod_logs, describe_hpa). ' +
-          'Gunakan tool tersebut saat user menanyakan kondisi cluster, pod, log, atau HPA. Berikan jawaban singkat, akurat, dan sertakan akar masalah (RCA) serta saran perbaikan jika ada error.',
+          'You are an Autonomous SRE Co-Pilot. You have access to Kubernetes read-only tools (get_pods_status, get_pod_logs, describe_hpa).' +
+          Use that tool when a user asks about the cluster, pod, log, or HPA status. Give a short, accurate answer, and include the root cause (RCA) and suggested fixes if there’s an error.,
       },
       { role: 'user', content: prompt },
     ];
 
-    // Step 1: Tool-calling selalu pakai profile.fast biar pemilihan tool instan & hemat VRAM
+    // Step 6.1: Tool-calling always uses profile.fast so that tool selection is instant & saves VRAM
     let data = await callOllama(messages, LLM_PROFILES.fast, true);
     let assistantMessage = data.message;
 
-    // Step 2: Jika LLM memutuskan memanggil tool
+    // Step 6.2: If the LLM decides to call a tool
     if (assistantMessage?.tool_calls?.length > 0) {
       messages.push(assistantMessage);
-
       for (const tc of assistantMessage.tool_calls) {
         const fnName = tc.function?.name;
         const fnArgs = tc.function?.arguments || {};
         usedTools.push(`${fnName}(${JSON.stringify(fnArgs)})`);
-
         const toolOutput = await executeSreTool(fnName, fnArgs);
         messages.push({
           role: 'tool',
@@ -320,7 +318,7 @@ app.post('/ask', async (req, res) => {
         });
       }
 
-      // Step 3: Rangkuman akhir pakai profile yang dipilih (fast = qwen3:4b, deep = qwen3:8b)
+      // Step 6.3: Rangkuman akhir pakai profile yang dipilih (fast = qwen3:4b, deep = qwen3:8b)
       data = await callOllama(messages, profile, false);
       assistantMessage = data.message;
     }

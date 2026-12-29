@@ -63,7 +63,7 @@ function Clear-MonitoringCrds {
         kubectl delete pods --all -n $Namespace --force --grace-period=0 --ignore-not-found=true --request-timeout=10s 2>$null | Out-Null
     }
 
-    Write-Log "[DEL] Melepas finalizer & menghapus CRD monitoring.coreos.com..." -ForegroundColor Yellow
+    Write-Log "[DEL] Removing the finalizer & deleting the monitoring.coreos.com CRD." -ForegroundColor Yellow
     $crdPatchFile = "$env:TEMP\crd-finalizer-patch.json"
     '{"metadata":{"finalizers":[]}}' | Set-Content -Path $crdPatchFile -Encoding ascii
 
@@ -123,13 +123,13 @@ function Wait-NamespaceDeleted {
     while ($elapsed -lt $TimeoutSeconds) {
         $exists = kubectl get namespace $NsName -o name --request-timeout=5s 2>$null
         if (-not $exists) {
-            Write-Log "[OK] Namespace '$NsName' bersih terhapus." -ForegroundColor Green
+            Write-Log "[OK] Namespace '$NsName' completely erased." -ForegroundColor Green
             return $true
         }
         Start-Sleep -Seconds 2
         $elapsed += 2
     }
-    Write-Log "[WARN] Namespace '$NsName' masih Terminating setelah ${TimeoutSeconds}s." -ForegroundColor Yellow
+    Write-Log "[WARN] Namespace '$NsName' still terminating after ${TimeoutSeconds}s." -ForegroundColor Yellow
     return $false
 }
 
@@ -138,7 +138,7 @@ function Remove-NamespaceForce {
     if (-not (Get-Command kubectl -ErrorAction SilentlyContinue)) { return }
     $exists = kubectl get namespace $NsName -o name --request-timeout=5s 2>$null
     if (-not $exists) {
-        Write-Log "[SKIP] Namespace '$NsName' sudah tidak ada." -ForegroundColor Yellow
+        Write-Log "[SKIP] Namespace '$NsName' it's no longer there." -ForegroundColor Yellow
         return
     }
 
@@ -162,7 +162,7 @@ function Remove-NamespaceForce {
 
     $stillThere = kubectl get namespace $NsName -o name --request-timeout=5s 2>$null
     if ($stillThere) {
-        Write-Log "[DEL] Namespace '$NsName' masih ada, memaksa /finalize..." -ForegroundColor Yellow
+        Write-Log "[DEL] Namespace '$NsName' masih ada, memaksa /finalize." -ForegroundColor Yellow
         $null = cmd /c "kubectl patch namespace $NsName --patch-file `"$nullPatchFile`" --type=merge --request-timeout=10s 2>nul"
         $nsJson = kubectl get namespace $NsName -o json --request-timeout=10s 2>$null
         if ($nsJson) {
@@ -278,7 +278,7 @@ try {
             $K8sAvailable = $true
             Write-Log "[OK] Kubernetes API ($KubeContext) siap." -ForegroundColor Green
         } else {
-            Write-Log "[WARN] Kubernetes API ($KubeContext) tidak merespons dalam 15 detik. Melewati fase K8s." -ForegroundColor Yellow
+            Write-Log "[WARN] Kubernetes API ($KubeContext) didn't respond in 15 seconds. Skipping the K8s phase." -ForegroundColor Yellow
         }
     }
 
@@ -290,7 +290,7 @@ try {
         if ($K8sAvailable) {
             $null = cmd /c "kubectl patch prometheus --all -n $MonNs --type=merge -p {`"spec`":{`"replicas`":0}} --request-timeout=10s 2>nul"
             foreach ($ns in @($MonNs, $MinioNs, "argocd", "ingress-nginx")) {
-                Write-Log "Scale-down namespace '$ns' ke 0..." -ForegroundColor Yellow
+                Write-Log "Scale-down namespace '$ns' ke 0." -ForegroundColor Yellow
                 kubectl scale deployment --all --replicas=0 -n $ns --request-timeout=10s 2>$null | Out-Null
                 kubectl scale statefulset --all --replicas=0 -n $ns --request-timeout=10s 2>$null | Out-Null
             }
@@ -301,7 +301,7 @@ try {
                 docker compose -f $ComposeFile --env-file $EnvFile --project-directory $ProjectRoot -p $ComposeProj stop 2>$null | Out-Null
             }
         }
-        Write-Log "[OK] Lab berhasil di-hibernate." -ForegroundColor Green
+        Write-Log "[OK] The lab has been put into hibernation." -ForegroundColor Green
         exit 0
     }
 
@@ -309,7 +309,7 @@ try {
     # MODE WAKE-UP: SCALE-UP
     # ==============================================================================
     if ($ScaleUp) {
-        Write-Phase "MODE SCALE-UP: MENGHIDUPKAN KEMBALI SELURUH LAB"
+        Write-Phase "MODE SCALE-UP: BRINGING THE WHOLE LAB BACK TO LIFE"
         if (Get-Command docker -ErrorAction SilentlyContinue) {
             docker start ollama-llm 2>$null | Out-Null
             if (Test-Path $ComposeFile) {
@@ -318,13 +318,13 @@ try {
         }
         if ($K8sAvailable) {
             foreach ($ns in @("ingress-nginx", "argocd", $MinioNs, $MonNs)) {
-                Write-Log "Scale-up namespace '$ns' ke 1..." -ForegroundColor Cyan
+                Write-Log "Scale-up namespace '$ns' on 1." -ForegroundColor Cyan
                 kubectl scale statefulset --all --replicas=1 -n $ns --request-timeout=10s 2>$null | Out-Null
                 kubectl scale deployment --all --replicas=1 -n $ns --request-timeout=10s 2>$null | Out-Null
             }
             $null = cmd /c "kubectl patch prometheus --all -n $MonNs --type=merge -p {`"spec`":{`"replicas`":$PromReplicas}} --request-timeout=10s 2>nul"
         }
-        Write-Log "[OK] Seluruh komponen lab sedang menyala kembali." -ForegroundColor Green
+        Write-Log "[OK] All the lab components are lighting up again." -ForegroundColor Green
         exit 0
     }
 
@@ -347,21 +347,21 @@ try {
     if ($K8sAvailable) {
         $hasArgoNs = kubectl get namespace argocd -o name --request-timeout=5s 2>$null
         if ($hasArgoNs) {
-            Write-Log "[INFO] Namespace 'argocd' ditemukan, membersihkan..." -ForegroundColor Cyan
+            Write-Log "[INFO] Namespace 'argocd' found, cleaning up." -ForegroundColor Cyan
             Remove-ArgoSampleResources -RemoveArgoCore $true
-            Write-Log "[INFO] Menjalankan Helm uninstall argocd..." -ForegroundColor Cyan
+            Write-Log "[INFO] Running Helm uninstall argocd." -ForegroundColor Cyan
             Invoke-HelmUninstallFast -ReleaseName "argocd" -Namespace "argocd"
             $null = cmd /c "kubectl delete clusterrole,clusterrolebinding -l app.kubernetes.io/part-of=argocd --ignore-not-found=true --request-timeout=10s 2>nul"
             Remove-NamespaceForce -NsName "argocd"
         } else {
-            Write-Log "[SKIP] Namespace 'argocd' sudah tidak ada." -ForegroundColor Yellow
+            Write-Log "[SKIP] The 'argocd' namespace no longer exists." -ForegroundColor Yellow
         }
 
         foreach ($sampleNs in @("dev-apps", "staging-apps", "prod-apps", "sample-app", "npm-app", "demo-apps")) {
             Remove-NamespaceForce -NsName $sampleNs
         }
 
-        Write-Log "[INFO] Membersihkan sisa CRD argoproj.io..." -ForegroundColor Cyan
+        Write-Log "[INFO] Cleaning up leftover CRD argoproj.io." -ForegroundColor Cyan
         Remove-CrdForce -Pattern "argoproj\.io"
         Write-Log "[OK] Argo CD cleanup completed." -ForegroundColor Green
     }
@@ -401,7 +401,7 @@ try {
             Clear-MonitoringCrds -Namespace $MonNs
             Remove-NamespaceForce -NsName $MonNs
         } else {
-            Write-Log "[SKIP] Namespace '$MonNs' sudah tidak ada." -ForegroundColor Yellow
+            Write-Log "[SKIP] Namespace '$MonNs' it's no longer there." -ForegroundColor Yellow
         }
 
         $hasMinioNs = kubectl get namespace $MinioNs -o name --request-timeout=5s 2>$null
@@ -409,10 +409,10 @@ try {
             Invoke-HelmUninstallFast -ReleaseName $MonReleaseMin -Namespace $MinioNs
             Remove-NamespaceForce -NsName $MinioNs
         } else {
-            Write-Log "[SKIP] Namespace '$MinioNs' sudah tidak ada." -ForegroundColor Yellow
+            Write-Log "[SKIP] Namespace '$MinioNs' it's no longer there." -ForegroundColor Yellow
         }
 
-        Write-Log "[INFO] Membersihkan sisa CRD monitoring.coreos.com..." -ForegroundColor Cyan
+        Write-Log "[INFO] Cleaning up leftover CRD monitoring.coreos.com." -ForegroundColor Cyan
         Remove-CrdForce -Pattern "monitoring\.coreos\.com"
         Write-Log "[OK] Monitoring, PGAdmin & DevOps (Vault + MinIO) cleanup completed." -ForegroundColor Green
     }
@@ -428,7 +428,7 @@ try {
             $null = cmd /c "kubectl delete validatingwebhookconfiguration ingress-nginx-admission --ignore-not-found=true --wait=false --request-timeout=10s 2>nul"
             Remove-NamespaceForce -NsName "ingress-nginx"
         } else {
-            Write-Log "[SKIP] Namespace 'ingress-nginx' sudah tidak ada." -ForegroundColor Yellow
+            Write-Log "[SKIP] Namespace 'ingress-nginx' it's no longer there." -ForegroundColor Yellow
         }
         Write-Log "[OK] Ingress-Nginx cleanup completed." -ForegroundColor Green
     }
@@ -475,15 +475,15 @@ try {
     if ($ResetWsl) {
         Write-Phase "PHASE 7: SHUTDOWN WSL & RESET KUBELET CACHE"
         wsl --shutdown
-        Write-Log "[OK] WSL dimatikan." -ForegroundColor Green
+        Write-Log "[OK] WSL turned off." -ForegroundColor Green
     } else {
-        Write-Log "[SKIP] Phase 7 (wsl --shutdown) dilewati. Pakai flag -ResetWsl kalau mau aktif." -ForegroundColor DarkGray
+        Write-Log "[SKIP] Phase 7 (wsl --shutdown) skipped. Use the -ResetWsl flag if you want to activate it." -ForegroundColor DarkGray
     }
 }
 catch {
-    Write-Host "[ERROR] Script berhenti di baris $($_.InvocationInfo.ScriptLineNumber): $($_.Exception.Message)" -ForegroundColor Red
+    Write-Host "[ERROR] Script stopped at line $($_.InvocationInfo.ScriptLineNumber): $($_.Exception.Message)" -ForegroundColor Red
     exit 1
 }
 finally {
-    Write-Host "[INFO] uninstall.ps1 selesai dijalankan." -ForegroundColor Cyan
+    Write-Host "[INFO] uninstall.ps1 finished running." -ForegroundColor Cyan
 }

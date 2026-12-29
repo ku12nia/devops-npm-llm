@@ -63,7 +63,7 @@ function Render-YamlTemplate {
         [string]$OutFile = ""
     )
     if (-not (Test-Path $TemplatePath)) {
-        Write-Log "[ERROR] Template tidak ditemukan: $TemplatePath" -ForegroundColor Red
+        Write-Log "[ERROR] Template not found: $TemplatePath" -ForegroundColor Red
         exit 1
     }
     $content = Get-Content $TemplatePath -Raw
@@ -436,7 +436,7 @@ if ($gpuMode -ne "cpu") {
         Write-Log "[WARN] ollama-llm is running ($gpuMode), but nvidia-smi inside the container has not responded." -ForegroundColor Yellow
     }
 } else {
-    Write-Log "[OK] ollama-llm siap di http://host.docker.internal:11434 | Mode: CPU-only" -ForegroundColor Green
+    Write-Log "[OK] ollama-llm ready in http://host.docker.internal:11434 | Mode: CPU-only" -ForegroundColor Green
 }
 
 
@@ -540,7 +540,7 @@ Write-Phase "PHASE 4 : KUBERNETES VALIDATION, INGRESS-NGINX & METRICS-SERVER"
 
 kubectl config use-context $KubeContext | Out-Null
 if (-not (Assert-KubeApiHealthy)) {
-    Write-Log "[ERROR] Kubernetes cluster ($KubeContext) tidak merespons." -ForegroundColor Red
+    Write-Log "[ERROR] Kubernetes cluster ($KubeContext) not responding." -ForegroundColor Red
     exit 1
 }
 Write-Log "[OK] Connected to Kubernetes context: $KubeContext" -ForegroundColor Green
@@ -577,7 +577,7 @@ if (Test-Path $CentralIngressPath) {
     kubectl apply -f $CentralIngressPath | Out-Null
     Write-Log "[OK] Centralized Ingress (nginx-ingress.yaml) applied." -ForegroundColor Green
 } else {
-    Write-Log "[WARN] File tidak ditemukan: $CentralIngressPath" -ForegroundColor Yellow
+    Write-Log "[WARN] File not found: $CentralIngressPath" -ForegroundColor Yellow
 }
 
 Write-Log "Deploying & patching Metrics-Server for HPA and resource metrics..." -ForegroundColor Cyan
@@ -605,7 +605,7 @@ Write-Phase "PHASE 5 : ARGO CD SETUP & INGRESS"
 
 $ArgoValuesPath = Join-Path $ProjectRoot "k8s\argocd\argocd-values.yaml"
 if (-not (Test-Path $ArgoValuesPath)) {
-    Write-Log "[ERROR] File tidak ditemukan: $ArgoValuesPath" -ForegroundColor Red
+    Write-Log "[ERROR] File not found: $ArgoValuesPath" -ForegroundColor Red
     exit 1
 }
 
@@ -622,7 +622,6 @@ helm upgrade --install argocd argo/argo-cd `
     -f $ArgoValuesPath `
     --wait --timeout 10m
 
-# Pastikan CRD applications.argoproj.io benar-benar terpasang
 $null = cmd /c "kubectl get crd applications.argoproj.io 2>nul"
 if ($LASTEXITCODE -ne 0) {
     Write-Log "[FIX] CRD 'applications.argoproj.io' tidak ditemukan. Installing ArgoCD CRDs..." -ForegroundColor Yellow
@@ -656,7 +655,7 @@ if (Test-Path $AppManifest) {
     if ($LASTEXITCODE -eq 0) {
         Write-Log "[OK] ArgoCD Applications registered (auto-sync enabled)." -ForegroundColor Green
     } else {
-        Write-Log "[ERROR] Gagal mendaftarkan ArgoCD Applications dari $AppManifest." -ForegroundColor Red
+        Write-Log "[ERROR] Failed to register ArgoCD Applications from $AppManifest." -ForegroundColor Red
         exit 1
     }
 } else {

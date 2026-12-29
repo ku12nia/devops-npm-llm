@@ -33,7 +33,7 @@ pipeline {
             steps {
                 script {
                     def targetEnv = env.TARGET_ENV ?: 'dev'
-                    // Untuk staging/prod, arahkan fallback ke branch dev/main untuk ambil file manifest Helm chart
+                    // For staging/prod, direct the fallback to the dev/main branch to fetch the Helm chart manifest file
                     def targetBranch = (targetEnv == 'prod') ? 'main' : 'dev' 
                     
                     if (env.LOCAL_SRC_PATH) {
@@ -41,7 +41,7 @@ pipeline {
                         if (!fileExists('Jenkinsfile')) {
                             error("❌ Workspace kosong! Pastikan repo sudah di-clone di folder host Windows.")
                         } else {
-                            echo "✅ Local source code siap dibuild."
+                            echo "✅ Local source code is ready to be built."
                         }
                     } else {
                         echo "🌐 Server Mode Active. Retrieving repository for environment: ${targetEnv} (Branch: ${targetBranch})..."

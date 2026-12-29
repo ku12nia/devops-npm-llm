@@ -11,7 +11,7 @@ metadata:
     app.kubernetes.io/name: argocd-rbac-cm
     app.kubernetes.io/part-of: argocd
 data:
-  # Berikan izin penuh (allow) untuk role admin
+# Give full permission (allow) to the admin role
   policy.csv: |
     p, role:admin, *, *, *, allow
     g, admin, role:admin
@@ -78,5 +78,5 @@ spec:
       prune: true
       selfHeal: true
     syncOptions:
-      - CreateNamespace=true  # Otomatis membuat namespace jika belum ada
+      - CreateNamespace=true  # Automatically create the namespace if it doesn't exist
       - RespectIgnoreDifferences=true
