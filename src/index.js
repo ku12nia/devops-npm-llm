@@ -192,7 +192,7 @@ async function executeSreTool(name, args = {}) {
   }
 }
 
-// --- 5. Hybrid Ollama Configutation (Fast vs Deep) ---
+// --- 5. Hybrid Ollama Configuration (Fast vs Deep) ---
 const OLLAMA_URL = process.env.OLLAMA_URL || 'http://host.docker.internal:11434/api/chat';
 const LLM_MODEL_FAST = process.env.LLM_MODEL_FAST || 'qwen3:4b';
 const LLM_MODEL_DEEP = process.env.LLM_MODEL_DEEP || 'qwen3:8b';
@@ -205,7 +205,7 @@ const LLM_PROFILES = {
     keep_alive: '10m',
     options: {
       num_ctx: 4096,
-      num_predict: 384,
+      num_predict: 512,
       num_gpu: 99,
       temperature: 0.2,
       repeat_penalty: 1.15,
@@ -294,8 +294,10 @@ app.post('/ask', async (req, res) => {
       {
         role: 'system',
         content:
-          'You are an Autonomous SRE Co-Pilot. You have access to Kubernetes read-only tools (get_pods_status, get_pod_logs, describe_hpa).' +
-          Use that tool when a user asks about the cluster, pod, log, or HPA status. Give a short, accurate answer, and include the root cause (RCA) and suggested fixes if there’s an error.,
+          '/no_think\n' +
+          'You are an Autonomous SRE Co-Pilot. You have access to Kubernetes read-only tools (get_pods_status, get_pod_logs, describe_hpa). ' +
+          'Use those tools when a user asks about the cluster, pod, log, or HPA status. Give a short, accurate answer in Bahasa Indonesia, include the root cause (RCA) and suggested fixes if there is an error. ' +
+          'Never output your internal thinking or monologue.',
       },
       { role: 'user', content: prompt },
     ];
@@ -324,6 +326,9 @@ app.post('/ask', async (req, res) => {
     }
 
     const durationSec = endTimer();
+    const rawAnswer = assistantMessage?.content || 'Tidak ada jawaban dari model.';
+    const cleanAnswer = rawAnswer.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+
     const payload = {
       mode,
       model: profile.model,
@@ -331,7 +336,7 @@ app.post('/ask', async (req, res) => {
       cached: false,
       tools_used: usedTools,
       prompt,
-      answer: assistantMessage?.content || 'Tidak ada jawaban dari model.',
+      answer: cleanAnswer || 'Model tidak mengembalikan jawaban akhir.',
     };
 
     setCachedAnswer(cacheKey, payload);
