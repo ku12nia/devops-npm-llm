@@ -322,6 +322,20 @@ sed -i -e 's/\r$//' install.sh
 
 ---
 
+## 🔌 API Endpoints (`node-app` — Hybrid Local LLM)
+
+The Autonomous SRE Co-Pilot (`src/index.js`) exposes the following endpoints at `http://node-app-dev.local`:
+
+| Method | Endpoint | Description | Request / Response |
+| :--- | :--- | :--- | :--- |
+| **`GET`** | `/` | Serves the Web Chat UI (`src/public/index.html`) with mode selector (`Auto`, `Fast`, `Deep`) & cache bypass toggle. | Returns HTML page |
+| **`POST`** | `/ask` | Sends an SRE prompt to the local Ollama hybrid router (`qwen3:4b` for `fast`, `qwen3:8b` for `deep`) with read-only K8s tool calling (`get_pods_status`, `get_pod_logs`, `describe_hpa`). | **Body:** `{ "prompt": "...", "mode": "fast" \| "deep", "bypass_cache": true \| false }`<br>**Response:** `{ mode, model, duration_seconds, cached, tools_used, prompt, answer }` |
+| **`GET`** | `/metrics` | Exposes Prometheus metrics (`prom-client`) including HTTP counters, AI inference duration histogram (`mode`, `model` labels), and tool call counts. | Prometheus text format |
+
+> **Internal Upstream:** Calls `POST http://host.docker.internal:11434/api/chat` on the host `ollama-llm` container (with `OLLAMA_MAX_LOADED_MODELS=1` for safe VRAM auto-swap on 6GB GPUs).
+
+---
+
 ## 🛠️ Hibernate (Scale-Down / Scale-Up) & Full Cleanup
 
 `uninstall.ps1` is wrapped in `try / catch / finally` for clean error reporting and supports zero-data-loss hibernation, full teardown, and optional WSL shutdown:
